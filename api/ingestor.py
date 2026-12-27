@@ -396,7 +396,7 @@ Return ONLY a valid JSON array (no markdown fences):
 
     try:
         client = genai.Client(api_key=api_key)
-        for model_name in ("gemini-2.5-flash-lite", "gemini-2.5-flash"):
+        for model_name in ("gemini-3.1-flash-lite", "gemini-2.5-flash", "gemini-2.5-flash-lite"):
             try:
                 resp = client.models.generate_content(model=model_name, contents=prompt)
                 raw = re.sub(r"^```json\s*|\s*```$", "", (resp.text or "").strip(), flags=re.IGNORECASE)
@@ -637,15 +637,15 @@ def run_single_language_step(
 
 def analyze_youtube_with_gemini_direct(
     canonical_url: str, title: str, language: str = "en"
-) -> Optional[Dict[str, Any]]:
+) -> tuple[Optional[Dict[str, Any]], str]:
     """
     Passes a public YouTube URL directly to Gemini via types.Part.from_uri().
     Google fetches the video natively, bypassing Vercel cloud-IP caption blocks!
-    Returns enriched metadata + transcript text, or None if unavailable.
+    Returns (enriched_dict_or_None, error_reason).
     """
     api_key = os.getenv("GEMINI_API_KEY")
     if not api_key or genai is None or genai_types is None:
-        return None
+        return None, "GEMINI_API_KEY or google-genai types missing"
 
     prompt = f"""Analyze this public YouTube video (expected language: {language}, title hint: "{title}").
 Listen to the speech and watch key visuals. Return ONLY a valid JSON object (no markdown fences):
@@ -661,13 +661,14 @@ Listen to the speech and watch key visuals. Return ONLY a valid JSON object (no 
   "alert_reason": "Short reason if urgency is HIGH or CRITICAL, else empty string"
 }}"""
 
+    last_err = ""
     try:
         client = genai.Client(api_key=api_key)
         video_part = genai_types.Part.from_uri(
             file_uri=canonical_url,
             mime_type="video/mp4",
         )
-        for model_name in ("gemini-2.5-flash", "gemini-2.5-flash-lite"):
+        for model_name in ("gemini-3.1-flash-lite", "gemini-2.5-flash", "gemini-2.5-flash-lite"):
             try:
                 resp = client.models.generate_content(
                     model=model_name,
@@ -691,12 +692,15 @@ Listen to the speech and watch key visuals. Return ONLY a valid JSON object (no 
                         "location": str(parsed.get("location") or "India")[:80],
                         "entities": str(parsed.get("entities") or "")[:200],
                         "alert_reason": str(parsed.get("alert_reason") or "")[:250],
-                    }
-            except Exception:
+                        "model_used": model_name,
+                    }, ""
+                last_err = f"{model_name}: unexpected JSON shape"
+            except Exception as exc:
+                last_err = f"{model_name}: {type(exc).__name__}: {str(exc)[:180]}"
                 continue
-    except Exception:
-        return None
-    return None
+    except Exception as exc:
+        return None, f"{type(exc).__name__}: {str(exc)[:180]}"
+    return None, last_err
 
 
 def analyze_single_youtube_url(url: str, language: str = "en") -> Dict[str, Any]:
@@ -734,7 +738,7 @@ def analyze_single_youtube_url(url: str, language: str = "en") -> Dict[str, Any]
     uh = url_hash(canonical_url)
 
     # Path 1: Gemini native YouTube video understanding (works on Vercel!)
-    direct = analyze_youtube_with_gemini_direct(canonical_url, title, lang)
+    direct, gemini_err = analyze_youtube_with_gemini_direct(canonical_url, title, lang)
     if direct:
         transcript_text = direct["transcript"]
         transcript_status = "FULL_TRANSCRIPT"
@@ -794,6 +798,7 @@ def analyze_single_youtube_url(url: str, language: str = "en") -> Dict[str, Any]
             "transcript_status": transcript_status,
             "transcript_chars": len(transcript_text),
             "analysis_engine": "gemini_native_video",
+            "model_used": direct.get("model_used", ""),
             "action": "UPDATED",
         }
 
@@ -835,6 +840,7 @@ def analyze_single_youtube_url(url: str, language: str = "en") -> Dict[str, Any]
         "transcript_status": transcript_status,
         "transcript_chars": len(transcript_text),
         "analysis_engine": "transcript_api_fallback",
+        "gemini_error": gemini_err,
         "action": "NEW" if res["new_count"] else ("UPDATED" if res["updated_count"] else "UNCHANGED"),
     }
 
