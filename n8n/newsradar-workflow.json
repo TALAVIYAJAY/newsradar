@@ -1,0 +1,63 @@
+{
+  "name": "NewsRadar — 24/7 Multilingual Alert Workflow",
+  "nodes": [
+    {
+      "parameters": {
+        "rule": { "interval": [{ "field": "minutes", "minutesInterval": 30 }] }
+      },
+      "id": "schedule-trigger",
+      "name": "Every 30 Minutes",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.2,
+      "position": [220, 300]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://newsradar-beta.vercel.app/api/py/ingest/run?per_feed=4",
+        "options": {}
+      },
+      "id": "run-ingest",
+      "name": "Trigger NewsRadar Ingestion",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [480, 300]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "number": [{ "value1": "={{ $json.alert_count }}", "operation": "larger", "value2": 0 }]
+        }
+      },
+      "id": "check-alerts",
+      "name": "New Urgent Alerts?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 1,
+      "position": [740, 300]
+    },
+    {
+      "parameters": {
+        "channel": "#newsradar-alerts",
+        "text": "=🚨 *NewsRadar Alert*\nNew stories ingested: {{ $json.new_count }}\nUrgent alerts flagged: {{ $json.alert_count }}\nView: https://newsradar-beta.vercel.app"
+      },
+      "id": "slack-notify",
+      "name": "Send Slack Alert",
+      "type": "n8n-nodes-base.slack",
+      "typeVersion": 2.2,
+      "position": [1000, 220]
+    }
+  ],
+  "connections": {
+    "Every 30 Minutes": {
+      "main": [[{ "node": "Trigger NewsRadar Ingestion", "type": "main", "index": 0 }]]
+    },
+    "Trigger NewsRadar Ingestion": {
+      "main": [[{ "node": "New Urgent Alerts?", "type": "main", "index": 0 }]]
+    },
+    "New Urgent Alerts?": {
+      "main": [[{ "node": "Send Slack Alert", "type": "main", "index": 0 }], []]
+    }
+  },
+  "active": false,
+  "settings": { "executionOrder": "v1" }
+}
