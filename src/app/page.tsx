@@ -11,11 +11,13 @@ import {
   ExternalLink,
   Globe,
   Loader2,
+  MapPin,
   Newspaper,
   Play,
   Radio,
   RefreshCw,
   Search,
+  Send,
   Sparkles,
   Video,
   X,
@@ -39,7 +41,22 @@ interface Article {
   source_type?: string;
   transcript_status?: string;
   transcript_text?: string;
+  location?: string;
+  entities?: string;
   published_at: string;
+  created_at: string;
+}
+
+interface WebhookLog {
+  id: number;
+  event_type: string;
+  article_title: string;
+  urgency: string;
+  target_url: string;
+  signature: string;
+  delivery_status: string;
+  http_status: number;
+  response_note: string;
   created_at: string;
 }
 
@@ -64,6 +81,7 @@ interface Stats {
   by_sentiment: Record<string, number>;
   by_department: Record<string, number>;
   by_source_type?: Record<string, number>;
+  by_location?: Record<string, number>;
   recent_runs?: IngestionRun[];
   last_run: IngestionRun | null;
   lock?: { active: boolean; locked_by: string };
@@ -298,15 +316,19 @@ export default function HomePage() {
   const [articles, setArticles] = useState<Article[]>([]);
   const [alerts, setAlerts] = useState<Article[]>([]);
   const [runs, setRuns] = useState<IngestionRun[]>([]);
+  const [webhookLogs, setWebhookLogs] = useState<WebhookLog[]>([]);
+  const [searchMode, setSearchMode] = useState<string>("sql_filter");
 
   const [langFilter, setLangFilter] = useState<string>("");
   const [sourceTypeFilter, setSourceTypeFilter] = useState<string>("");
   const [urgencyFilter, setUrgencyFilter] = useState<string>("");
   const [deptFilter, setDeptFilter] = useState<string>("");
+  const [locationFilter, setLocationFilter] = useState<string>("");
   const [search, setSearch] = useState<string>("");
   const [ytUrl, setYtUrl] = useState<string>("");
   const [ytLang, setYtLang] = useState<string>("en");
   const [ytBusy, setYtBusy] = useState(false);
+  const [webhookBusy, setWebhookBusy] = useState(false);
   const [expandedTranscriptId, setExpandedTranscriptId] = useState<number | null>(null);
 
   const [loading, setLoading] = useState(false);
@@ -326,33 +348,40 @@ export default function HomePage() {
       if (sourceTypeFilter) qs.set("source_type", sourceTypeFilter);
       if (urgencyFilter) qs.set("urgency", urgencyFilter);
       if (deptFilter) qs.set("department", deptFilter);
+      if (locationFilter) qs.set("location", locationFilter);
       if (search.trim()) qs.set("q", search.trim());
 
-      const [hRes, sRes, aRes, alRes, rRes] = await Promise.all([
+      const [hRes, sRes, aRes, alRes, rRes, wRes] = await Promise.all([
         fetch("/api/py/health"),
         fetch("/api/py/stats"),
         fetch(`/api/py/articles?${qs.toString()}`),
         fetch("/api/py/alerts"),
         fetch("/api/py/ingest/runs"),
+        fetch("/api/py/alerts/webhooks"),
       ]);
 
-      const [hJ, sJ, aJ, alJ, rJ] = await Promise.all([
+      const [hJ, sJ, aJ, alJ, rJ, wJ] = await Promise.all([
         hRes.json(),
         sRes.json(),
         aRes.json(),
         alRes.json(),
         rRes.json(),
+        wRes.json(),
       ]);
 
       setHealth(hJ);
       if (sRes.ok) setStats(sJ);
-      if (aRes.ok) setArticles(aJ.articles || []);
+      if (aRes.ok) {
+        setArticles(aJ.articles || []);
+        setSearchMode(aJ.search_mode || "sql_filter");
+      }
       if (alRes.ok) setAlerts(alJ.alerts || []);
       if (rRes.ok) setRuns(rJ.runs || []);
+      if (wRes.ok) setWebhookLogs(wJ.webhooks || []);
     } finally {
       setLoading(false);
     }
-  }, [langFilter, sourceTypeFilter, urgencyFilter, deptFilter, search]);
+  }, [langFilter, sourceTypeFilter, urgencyFilter, deptFilter, locationFilter, search]);
 
   useEffect(() => {
     loadAll();
@@ -503,6 +532,27 @@ export default function HomePage() {
     }
   };
 
+  const handleTestWebhook = async () => {
+    if (webhookBusy) return;
+    setWebhookBusy(true);
+    try {
+      const res = await fetch("/api/py/alerts/test-webhook", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({}),
+      });
+      const data = await res.json();
+      if (res.ok) {
+        flash(`Webhook ${data.delivery_status}: signed with ${String(data.signature || "").slice(0, 22)}...`);
+        await loadAll();
+      } else {
+        flash(data.detail || "Webhook test failed.");
+      }
+    } finally {
+      setWebhookBusy(false);
+    }
+  };
+
   const navItems: Array<{ id: View; label: string; icon: React.ComponentType<{ className?: string }>; badge?: number }> = [
     { id: "feed", label: "Live Feed", icon: Newspaper },
     { id: "alerts", label: "Urgent Alerts", icon: AlertTriangle, badge: stats?.open_alerts || 0 },
@@ -511,6 +561,7 @@ export default function HomePage() {
   ];
 
   const departments = Object.keys(stats?.by_department || {});
+  const locations = Object.keys(stats?.by_location || {});
 
   return (
     <div className="min-h-screen flex bg-[#070b14] text-slate-100">
@@ -821,19 +872,24 @@ export default function HomePage() {
                   </div>
                 </div>
                 <div className="grid grid-cols-1 sm:grid-cols-12 gap-2.5">
-                  <div className="relative sm:col-span-6">
+                  <div className="relative sm:col-span-4">
                     <Search className="w-4 h-4 text-slate-500 absolute left-3 top-2.5" />
                     <input
                       value={search}
                       onChange={(e) => setSearch(e.target.value)}
-                      placeholder="Search translated headlines, summaries, sources..."
-                      className="w-full pl-9 pr-3 py-2 rounded-xl bg-black/30 border border-white/[0.08] text-xs text-white placeholder-slate-500 focus:outline-none focus:border-sky-400"
+                      placeholder="Full-text search headlines & transcripts..."
+                      className="w-full pl-9 pr-14 py-2 rounded-xl bg-black/30 border border-white/[0.08] text-xs text-white placeholder-slate-500 focus:outline-none focus:border-sky-400"
                     />
+                    {search.trim() && (
+                      <span className="absolute right-2 top-2 px-1.5 py-0.5 rounded text-[9px] font-mono bg-sky-500/20 text-sky-300">
+                        {searchMode === "postgres_fts" ? "FTS" : "SQL"}
+                      </span>
+                    )}
                   </div>
                   <select
                     value={urgencyFilter}
                     onChange={(e) => setUrgencyFilter(e.target.value)}
-                    className="sm:col-span-3 px-3 py-2 rounded-xl bg-black/30 border border-white/[0.08] text-xs text-slate-200 focus:outline-none focus:border-sky-400"
+                    className="sm:col-span-2 px-3 py-2 rounded-xl bg-black/30 border border-white/[0.08] text-xs text-slate-200 focus:outline-none focus:border-sky-400"
                   >
                     <option value="">All Urgencies</option>
                     <option value="CRITICAL">Critical</option>
@@ -850,6 +906,18 @@ export default function HomePage() {
                     {departments.map((d) => (
                       <option key={d} value={d}>
                         {d}
+                      </option>
+                    ))}
+                  </select>
+                  <select
+                    value={locationFilter}
+                    onChange={(e) => setLocationFilter(e.target.value)}
+                    className="sm:col-span-3 px-3 py-2 rounded-xl bg-black/30 border border-white/[0.08] text-xs text-slate-200 focus:outline-none focus:border-sky-400"
+                  >
+                    <option value="">All Locations</option>
+                    {locations.map((loc) => (
+                      <option key={loc} value={loc}>
+                        {loc}
                       </option>
                     ))}
                   </select>
@@ -902,6 +970,12 @@ export default function HomePage() {
                           <span className="px-2 py-0.5 rounded-full bg-white/[0.04] text-slate-300 border border-white/[0.08]">
                             {a.department}
                           </span>
+                          {a.location && (
+                            <span className="inline-flex items-center gap-0.5 px-2 py-0.5 rounded-full bg-teal-500/15 text-teal-300 border border-teal-500/25">
+                              <MapPin className="w-2.5 h-2.5" />
+                              {a.location}
+                            </span>
+                          )}
                         </div>
                         <h2 className="text-sm font-semibold text-white leading-snug">
                           {a.english_title || a.original_title}
@@ -914,6 +988,22 @@ export default function HomePage() {
                         <p className="text-xs text-slate-300/90 leading-relaxed line-clamp-3">
                           {a.summary}
                         </p>
+                        {a.entities && (
+                          <div className="flex flex-wrap gap-1">
+                            {a.entities
+                              .split(",")
+                              .map((e) => e.trim())
+                              .filter(Boolean)
+                              .map((ent) => (
+                                <span
+                                  key={ent}
+                                  className="px-2 py-0.5 rounded-md bg-white/[0.04] text-[10px] text-slate-400 border border-white/[0.06]"
+                                >
+                                  #{ent}
+                                </span>
+                              ))}
+                          </div>
+                        )}
                         {a.transcript_text && (
                           <div className="space-y-1.5">
                             <button
@@ -1036,7 +1126,7 @@ export default function HomePage() {
                 <RunHistoryChart runs={stats?.recent_runs || []} />
               </div>
 
-              <div className="grid grid-cols-1 md:grid-cols-3 gap-5">
+              <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-5">
                 <BarBreakdown
                   title="By Source Type"
                   data={stats?.by_source_type || {}}
@@ -1053,6 +1143,11 @@ export default function HomePage() {
                   title="By Department"
                   data={stats?.by_department || {}}
                   colorClass="bg-emerald-500"
+                />
+                <BarBreakdown
+                  title="By Location"
+                  data={stats?.by_location || {}}
+                  colorClass="bg-teal-500"
                 />
               </div>
             </div>
@@ -1072,13 +1167,75 @@ export default function HomePage() {
                     <code className="text-emerald-300">n8n/newsradar-workflow.json</code> included.
                   </p>
                 </div>
-                <button
-                  onClick={handleFetchLiveNow}
-                  disabled={progress.running}
-                  className="px-4 py-2.5 rounded-xl bg-sky-500 hover:bg-sky-400 text-white text-xs font-semibold cursor-pointer shrink-0 disabled:opacity-60"
-                >
-                  {progress.running ? "Fetching..." : "Fetch Live Now"}
-                </button>
+                <div className="flex items-center gap-2 shrink-0">
+                  <button
+                    onClick={handleTestWebhook}
+                    disabled={webhookBusy}
+                    className="inline-flex items-center gap-1.5 px-3.5 py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-semibold cursor-pointer disabled:opacity-60"
+                  >
+                    <Send className="w-3.5 h-3.5" />
+                    {webhookBusy ? "Sending..." : "Test Alert Webhook"}
+                  </button>
+                  <button
+                    onClick={handleFetchLiveNow}
+                    disabled={progress.running}
+                    className="px-4 py-2.5 rounded-xl bg-sky-500 hover:bg-sky-400 text-white text-xs font-semibold cursor-pointer disabled:opacity-60"
+                  >
+                    {progress.running ? "Fetching..." : "Fetch Live Now"}
+                  </button>
+                </div>
+              </div>
+
+              {/* HMAC-SHA256 Alert Webhook Delivery Logs */}
+              <div className="rounded-3xl border border-white/[0.08] bg-[#0d1424] overflow-hidden">
+                <div className="px-5 py-4 border-b border-white/[0.07] flex items-center justify-between gap-2">
+                  <h3 className="text-sm font-semibold text-white flex items-center gap-2">
+                    <Send className="w-4 h-4 text-emerald-400" />
+                    Alert Webhook Dispatch Logs ({webhookLogs.length})
+                  </h3>
+                  <span className="text-[10px] font-mono text-slate-400">HMAC-SHA256 Signed</span>
+                </div>
+                {webhookLogs.length === 0 ? (
+                  <p className="p-6 text-center text-xs text-slate-500">
+                    No webhook dispatches yet. Click <strong>Test Alert Webhook</strong> to preview a signed payload.
+                  </p>
+                ) : (
+                  <div className="overflow-x-auto">
+                    <table className="w-full text-xs text-left">
+                      <thead className="bg-white/[0.02] text-slate-400 border-b border-white/[0.07]">
+                        <tr>
+                          <th className="py-2.5 px-4">Event</th>
+                          <th className="py-2.5 px-4">Article</th>
+                          <th className="py-2.5 px-4">Status</th>
+                          <th className="py-2.5 px-4">Signature</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-white/[0.05]">
+                        {webhookLogs.map((w) => (
+                          <tr key={w.id}>
+                            <td className="py-2.5 px-4 font-mono text-[11px] text-slate-300">{w.event_type}</td>
+                            <td className="py-2.5 px-4 text-slate-200 max-w-xs truncate">{w.article_title}</td>
+                            <td className="py-2.5 px-4">
+                              <span
+                                className={`px-2 py-0.5 rounded-full text-[10px] font-semibold ${
+                                  w.delivery_status === "DELIVERED"
+                                    ? "bg-emerald-500/20 text-emerald-300"
+                                    : w.delivery_status === "SIMULATED"
+                                    ? "bg-sky-500/20 text-sky-300"
+                                    : "bg-rose-500/20 text-rose-300"
+                                }`}
+                              >
+                                {w.delivery_status}
+                                {w.http_status ? ` (${w.http_status})` : ""}
+                              </span>
+                            </td>
+                            <td className="py-2.5 px-4 font-mono text-[10px] text-slate-500">{w.signature}</td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                )}
               </div>
 
               <div className="rounded-3xl border border-white/[0.08] bg-[#0d1424] overflow-hidden">

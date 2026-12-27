@@ -74,6 +74,8 @@ def init_db() -> None:
                         source_type TEXT NOT NULL DEFAULT 'NEWS_RSS',
                         transcript_status TEXT NOT NULL DEFAULT 'NONE',
                         transcript_text TEXT NOT NULL DEFAULT '',
+                        location TEXT NOT NULL DEFAULT 'India',
+                        entities TEXT NOT NULL DEFAULT '',
                         published_at TEXT NOT NULL DEFAULT '',
                         created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
                         updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
@@ -87,8 +89,29 @@ def init_db() -> None:
                     "ALTER TABLE articles ADD COLUMN IF NOT EXISTS source_type TEXT NOT NULL DEFAULT 'NEWS_RSS';",
                     "ALTER TABLE articles ADD COLUMN IF NOT EXISTS transcript_status TEXT NOT NULL DEFAULT 'NONE';",
                     "ALTER TABLE articles ADD COLUMN IF NOT EXISTS transcript_text TEXT NOT NULL DEFAULT '';",
+                    "ALTER TABLE articles ADD COLUMN IF NOT EXISTS location TEXT NOT NULL DEFAULT 'India';",
+                    "ALTER TABLE articles ADD COLUMN IF NOT EXISTS entities TEXT NOT NULL DEFAULT '';",
                 ):
                     cur.execute(sql)
+
+                # PostgreSQL Full-Text Search GIN index across headlines, summaries & transcripts
+                cur.execute(
+                    """
+                    CREATE INDEX IF NOT EXISTS idx_articles_fts
+                    ON articles
+                    USING GIN (
+                        to_tsvector('english',
+                            coalesce(english_title, '') || ' ' ||
+                            coalesce(original_title, '') || ' ' ||
+                            coalesce(summary, '') || ' ' ||
+                            coalesce(transcript_text, '') || ' ' ||
+                            coalesce(location, '') || ' ' ||
+                            coalesce(entities, '') || ' ' ||
+                            coalesce(department, '')
+                        )
+                    );
+                    """
+                )
 
                 cur.execute(
                     """
@@ -127,6 +150,22 @@ def init_db() -> None:
                 cur.execute(
                     "INSERT INTO ingestion_lock (id, locked_by, locked_at_epoch) VALUES (1, '', 0) ON CONFLICT (id) DO NOTHING;"
                 )
+                cur.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS webhook_logs (
+                        id SERIAL PRIMARY KEY,
+                        event_type TEXT NOT NULL,
+                        article_title TEXT NOT NULL,
+                        urgency TEXT NOT NULL DEFAULT 'HIGH',
+                        target_url TEXT NOT NULL DEFAULT '',
+                        signature TEXT NOT NULL DEFAULT '',
+                        delivery_status TEXT NOT NULL DEFAULT 'SIMULATED',
+                        http_status INTEGER NOT NULL DEFAULT 0,
+                        response_note TEXT NOT NULL DEFAULT '',
+                        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+                    );
+                    """
+                )
             conn.commit()
     else:
         with sqlite3.connect(get_sqlite_path()) as conn:
@@ -150,6 +189,8 @@ def init_db() -> None:
                     source_type TEXT NOT NULL DEFAULT 'NEWS_RSS',
                     transcript_status TEXT NOT NULL DEFAULT 'NONE',
                     transcript_text TEXT NOT NULL DEFAULT '',
+                    location TEXT NOT NULL DEFAULT 'India',
+                    entities TEXT NOT NULL DEFAULT '',
                     published_at TEXT NOT NULL DEFAULT '',
                     created_at TEXT NOT NULL DEFAULT (datetime('now')),
                     updated_at TEXT NOT NULL DEFAULT (datetime('now'))
@@ -163,6 +204,8 @@ def init_db() -> None:
                 "ALTER TABLE articles ADD COLUMN source_type TEXT NOT NULL DEFAULT 'NEWS_RSS';",
                 "ALTER TABLE articles ADD COLUMN transcript_status TEXT NOT NULL DEFAULT 'NONE';",
                 "ALTER TABLE articles ADD COLUMN transcript_text TEXT NOT NULL DEFAULT '';",
+                "ALTER TABLE articles ADD COLUMN location TEXT NOT NULL DEFAULT 'India';",
+                "ALTER TABLE articles ADD COLUMN entities TEXT NOT NULL DEFAULT '';",
             ):
                 try:
                     conn.execute(col_sql)
@@ -208,6 +251,22 @@ def init_db() -> None:
             )
             conn.execute(
                 "INSERT OR IGNORE INTO ingestion_lock (id, locked_by, locked_at_epoch) VALUES (1, '', 0);"
+            )
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS webhook_logs (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    event_type TEXT NOT NULL,
+                    article_title TEXT NOT NULL,
+                    urgency TEXT NOT NULL DEFAULT 'HIGH',
+                    target_url TEXT NOT NULL DEFAULT '',
+                    signature TEXT NOT NULL DEFAULT '',
+                    delivery_status TEXT NOT NULL DEFAULT 'SIMULATED',
+                    http_status INTEGER NOT NULL DEFAULT 0,
+                    response_note TEXT NOT NULL DEFAULT '',
+                    created_at TEXT NOT NULL DEFAULT (datetime('now'))
+                );
+                """
             )
             conn.commit()
 

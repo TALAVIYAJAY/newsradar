@@ -28,6 +28,7 @@ from ingestor import (
     run_ingestion_cycle,
     run_single_language_step,
 )
+from webhooks import dispatch_alert_webhook
 
 load_dotenv(".env.local")
 load_dotenv()
@@ -78,6 +79,10 @@ class FinalizeRunRequest(BaseModel):
 class AnalyzeYouTubeRequest(BaseModel):
     url: str = Field(..., min_length=8, max_length=300)
     language: str = Field(default="en", pattern=r"^(en|hi|ta|pa)$")
+
+
+class TestWebhookRequest(BaseModel):
+    target_url: Optional[str] = Field(default=None, max_length=400)
 
 
 @app.get("/api/py/health")
@@ -178,35 +183,79 @@ def list_articles(
     urgency: Optional[str] = Query(default=None),
     sentiment: Optional[str] = Query(default=None),
     source_type: Optional[str] = Query(default=None),
+    location: Optional[str] = Query(default=None),
     q: Optional[str] = Query(default=None),
     limit: int = Query(default=60, ge=1, le=200),
 ):
-    rows = fetch_all(
-        "SELECT * FROM articles ORDER BY id DESC LIMIT 250;",
-        "SELECT * FROM articles ORDER BY id DESC LIMIT 250;",
-    )
+    """
+    Queries articles with native SQL filtering and PostgreSQL Full-Text Search
+    (tsvector + GIN index + ts_rank) when running on Neon Postgres.
+    Falls back to parameterized SQL LIKE search on SQLite locally.
+    """
+    where_pg = ["1=1"]
+    where_sq = ["1=1"]
+    params_pg = []
+    params_sq = []
+
     if language:
-        rows = [r for r in rows if (r.get("language") or "").lower() == language.lower()]
+        where_pg.append("LOWER(language) = LOWER(%s)")
+        where_sq.append("LOWER(language) = LOWER(?)")
+        params_pg.append(language)
+        params_sq.append(language)
     if department:
-        rows = [r for r in rows if (r.get("department") or "").lower() == department.lower()]
+        where_pg.append("LOWER(department) = LOWER(%s)")
+        where_sq.append("LOWER(department) = LOWER(?)")
+        params_pg.append(department)
+        params_sq.append(department)
     if urgency:
-        rows = [r for r in rows if (r.get("urgency") or "").upper() == urgency.upper()]
+        where_pg.append("UPPER(urgency) = UPPER(%s)")
+        where_sq.append("UPPER(urgency) = UPPER(?)")
+        params_pg.append(urgency)
+        params_sq.append(urgency)
     if sentiment:
-        rows = [r for r in rows if (r.get("sentiment") or "").upper() == sentiment.upper()]
+        where_pg.append("UPPER(sentiment) = UPPER(%s)")
+        where_sq.append("UPPER(sentiment) = UPPER(?)")
+        params_pg.append(sentiment)
+        params_sq.append(sentiment)
     if source_type:
-        rows = [r for r in rows if (r.get("source_type") or "NEWS_RSS").upper() == source_type.upper()]
+        where_pg.append("UPPER(source_type) = UPPER(%s)")
+        where_sq.append("UPPER(source_type) = UPPER(?)")
+        params_pg.append(source_type)
+        params_sq.append(source_type)
+    if location:
+        where_pg.append("LOWER(location) = LOWER(%s)")
+        where_sq.append("LOWER(location) = LOWER(?)")
+        params_pg.append(location)
+        params_sq.append(location)
+
+    order_pg = "id DESC"
+    search_mode = "sql_filter"
     if q and q.strip():
-        needle = q.strip().lower()
-        rows = [
-            r
-            for r in rows
-            if needle in (r.get("english_title") or "").lower()
-            or needle in (r.get("original_title") or "").lower()
-            or needle in (r.get("summary") or "").lower()
-            or needle in (r.get("source") or "").lower()
-            or needle in (r.get("department") or "").lower()
-        ]
-    return {"articles": rows[:limit], "total": len(rows)}
+        needle = q.strip()
+        fts_expr = (
+            "to_tsvector('english', coalesce(english_title,'') || ' ' || coalesce(original_title,'') || ' ' || "
+            "coalesce(summary,'') || ' ' || coalesce(transcript_text,'') || ' ' || "
+            "coalesce(location,'') || ' ' || coalesce(entities,'') || ' ' || coalesce(department,''))"
+        )
+        where_pg.append(f"({fts_expr} @@ plainto_tsquery('english', %s) OR LOWER(original_title) LIKE LOWER(%s))")
+        params_pg.extend([needle, f"%{needle}%"])
+        order_pg = f"ts_rank({fts_expr}, plainto_tsquery('english', %s)) DESC, id DESC"
+        params_pg.append(needle)
+
+        like_val = f"%{needle}%"
+        where_sq.append(
+            "(LOWER(english_title) LIKE LOWER(?) OR LOWER(original_title) LIKE LOWER(?) OR "
+            "LOWER(summary) LIKE LOWER(?) OR LOWER(transcript_text) LIKE LOWER(?) OR "
+            "LOWER(location) LIKE LOWER(?) OR LOWER(entities) LIKE LOWER(?) OR "
+            "LOWER(source) LIKE LOWER(?) OR LOWER(department) LIKE LOWER(?))"
+        )
+        params_sq.extend([like_val] * 8)
+        search_mode = "postgres_fts" if get_db_mode() == "postgres" else "sqlite_like"
+
+    sql_pg = f"SELECT * FROM articles WHERE {' AND '.join(where_pg)} ORDER BY {order_pg} LIMIT %s;"
+    sql_sq = f"SELECT * FROM articles WHERE {' AND '.join(where_sq)} ORDER BY id DESC LIMIT ?;"
+    rows = fetch_all(sql_pg, sql_sq, (*params_pg, limit) if get_db_mode() == "postgres" else (*params_sq, limit))
+    return {"articles": rows, "total": len(rows), "search_mode": search_mode}
 
 
 @app.get("/api/py/alerts")
@@ -236,11 +285,43 @@ def update_alert_status(article_id: int, payload: AlertStatusRequest):
     return {"id": article_id, "alert_status": payload.alert_status}
 
 
+@app.post("/api/py/alerts/test-webhook")
+def test_alert_webhook(payload: TestWebhookRequest):
+    """Triggers a signed HMAC-SHA256 alert webhook (or simulated preview if URL unset)."""
+    sample = fetch_all(
+        "SELECT * FROM articles ORDER BY CASE WHEN urgency='CRITICAL' THEN 0 WHEN urgency='HIGH' THEN 1 ELSE 2 END, id DESC LIMIT 1;",
+        "SELECT * FROM articles ORDER BY CASE WHEN urgency='CRITICAL' THEN 0 WHEN urgency='HIGH' THEN 1 ELSE 2 END, id DESC LIMIT 1;",
+    )
+    article = sample[0] if sample else {
+        "id": 0,
+        "english_title": "Test Alert: Severe flooding warning issued in Chennai",
+        "language": "en",
+        "source": "NewsRadar Simulator",
+        "source_type": "NEWS_RSS",
+        "urgency": "CRITICAL",
+        "sentiment": "NEGATIVE",
+        "department": "Infrastructure",
+        "location": "Chennai",
+        "alert_reason": "Manual webhook pipeline test",
+        "url": "https://newsradar-beta.vercel.app",
+    }
+    return dispatch_alert_webhook(article, event_type="WEBHOOK_TEST", target_url=payload.target_url)
+
+
+@app.get("/api/py/alerts/webhooks")
+def list_webhook_logs():
+    logs = fetch_all(
+        "SELECT * FROM webhook_logs ORDER BY id DESC LIMIT 20;",
+        "SELECT * FROM webhook_logs ORDER BY id DESC LIMIT 20;",
+    )
+    return {"webhooks": logs}
+
+
 @app.get("/api/py/stats")
 def get_stats():
     rows = fetch_all(
-        "SELECT language, sentiment, urgency, department, alert_status, source_type FROM articles;",
-        "SELECT language, sentiment, urgency, department, alert_status, source_type FROM articles;",
+        "SELECT language, sentiment, urgency, department, alert_status, source_type, location FROM articles;",
+        "SELECT language, sentiment, urgency, department, alert_status, source_type, location FROM articles;",
     )
     runs = fetch_all(
         """
@@ -262,6 +343,7 @@ def get_stats():
     by_sentiment = dict(Counter(r.get("sentiment") or "NEUTRAL" for r in rows))
     by_department = dict(Counter(r.get("department") or "Governance" for r in rows))
     by_source_type = dict(Counter(r.get("source_type") or "NEWS_RSS" for r in rows))
+    by_location = dict(Counter(r.get("location") or "India" for r in rows))
     open_alerts = sum(
         1
         for r in rows
@@ -274,6 +356,7 @@ def get_stats():
         "by_sentiment": by_sentiment,
         "by_department": by_department,
         "by_source_type": by_source_type,
+        "by_location": by_location,
         "recent_runs": list(reversed(runs)),
         "last_run": runs[0] if runs else None,
         "lock": get_lock_status(),

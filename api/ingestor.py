@@ -97,6 +97,25 @@ DEPT_KEYWORDS = {
     "Finance": ["budget", "tax", "gst", "rupee", "bank", "inflation", "economy", "subsidy", "fund"],
 }
 
+LOCATION_KEYWORDS = [
+    ("Chennai", ["chennai", "சென்னை"]),
+    ("Coimbatore", ["coimbatore", "கோவை"]),
+    ("Tamil Nadu", ["tamil nadu", "tamilnadu", "தமிழ்நாடு"]),
+    ("Punjab", ["punjab", "ludhiana", "amritsar", "chandigarh", "ਪੰਜਾਬ"]),
+    ("Uttarakhand", ["uttarakhand", "dehradun", "rishikesh", "haridwar", "उत्तराखंड"]),
+    ("Delhi", ["delhi", "new delhi", "दिल्ली"]),
+    ("Mumbai", ["mumbai", "maharashtra", "मुंबई"]),
+    ("Bengaluru", ["bengaluru", "bangalore", "karnataka"]),
+    ("Hyderabad", ["hyderabad", "telangana"]),
+    ("Kolkata", ["kolkata", "west bengal"]),
+]
+
+ENTITY_KEYWORDS = [
+    "Ministry of Health", "Health Department", "Police", "High Court", "Supreme Court",
+    "Metro", "Railways", "GST Council", "RBI", "NDRF", "Disaster Management",
+    "Municipal Corporation", "CM", "PM", "Governor", "University", "Parliament",
+]
+
 
 def url_hash(url: str) -> str:
     return hashlib.sha256(url.strip().encode("utf-8")).hexdigest()[:32]
@@ -289,6 +308,20 @@ def fetch_rss_for_language(language: str, per_feed: int = 4) -> List[Dict[str, s
     return items
 
 
+def _extract_location(text: str) -> str:
+    low = (text or "").lower()
+    for canonical, words in LOCATION_KEYWORDS:
+        if any(w in low for w in words):
+            return canonical
+    return "India"
+
+
+def _extract_entities(text: str) -> str:
+    low = (text or "").lower()
+    found = [ent for ent in ENTITY_KEYWORDS if ent.lower() in low]
+    return ", ".join(found[:4])
+
+
 def _heuristic_enrich(item: Dict[str, str]) -> Dict[str, str]:
     combined = f"{item['original_title']} {item.get('description', '')}".lower()
     department = "Governance"
@@ -305,12 +338,15 @@ def _heuristic_enrich(item: Dict[str, str]) -> Dict[str, str]:
         urgency = "LOW"
         sentiment = "NEUTRAL"
         alert_reason = ""
+    raw_combined = f"{item['original_title']} {item.get('description', '')}"
     return {
         "english_title": item["original_title"],
         "summary": item.get("description") or item["original_title"],
         "sentiment": sentiment,
         "urgency": urgency,
         "department": department,
+        "location": _extract_location(raw_combined),
+        "entities": _extract_entities(raw_combined),
         "alert_reason": alert_reason,
     }
 
@@ -350,6 +386,8 @@ Return ONLY a valid JSON array (no markdown fences):
     "sentiment": "POSITIVE" | "NEUTRAL" | "NEGATIVE",
     "urgency": "LOW" | "MEDIUM" | "HIGH" | "CRITICAL",
     "department": "Health" | "Transport" | "Law & Order" | "Infrastructure" | "Education" | "Finance" | "Governance",
+    "location": "Primary city or state (e.g., Chennai, Tamil Nadu, Punjab, Uttarakhand, Delhi, India)",
+    "entities": "Comma-separated key ministries, agencies, or topics (max 4)",
     "alert_reason": "Short reason if urgency is HIGH or CRITICAL, else empty string"
   }}
 ]"""
@@ -375,6 +413,8 @@ Return ONLY a valid JSON array (no markdown fences):
                                     "sentiment": str(p.get("sentiment") or "NEUTRAL").upper(),
                                     "urgency": str(p.get("urgency") or "LOW").upper(),
                                     "department": str(p.get("department") or "Governance"),
+                                    "location": str(p.get("location") or _extract_location(item["original_title"]))[:80],
+                                    "entities": str(p.get("entities") or _extract_entities(item["original_title"]))[:200],
                                     "alert_reason": str(p.get("alert_reason") or "")[:250],
                                 }
                             )
@@ -444,9 +484,9 @@ def _smart_upsert_items(items: List[Dict[str, str]], language: str) -> Dict[str,
             INSERT INTO articles (
                 url_hash, content_hash, source, language, original_title, english_title,
                 summary, url, sentiment, urgency, department, alert_reason, alert_status,
-                source_type, transcript_status, transcript_text, published_at
+                source_type, transcript_status, transcript_text, location, entities, published_at
             )
-            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, 'OPEN', %s, %s, %s, %s)
+            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, 'OPEN', %s, %s, %s, %s, %s, %s)
             ON CONFLICT (url_hash) DO UPDATE SET
                 content_hash = EXCLUDED.content_hash,
                 original_title = EXCLUDED.original_title,
@@ -459,24 +499,33 @@ def _smart_upsert_items(items: List[Dict[str, str]], language: str) -> Dict[str,
                 source_type = EXCLUDED.source_type,
                 transcript_status = EXCLUDED.transcript_status,
                 transcript_text = EXCLUDED.transcript_text,
+                location = EXCLUDED.location,
+                entities = EXCLUDED.entities,
                 updated_at = NOW();
             """,
             """
             INSERT OR REPLACE INTO articles (
                 url_hash, content_hash, source, language, original_title, english_title,
                 summary, url, sentiment, urgency, department, alert_reason, alert_status,
-                source_type, transcript_status, transcript_text, published_at, updated_at
+                source_type, transcript_status, transcript_text, location, entities, published_at, updated_at
             )
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'OPEN', ?, ?, ?, ?, datetime('now'));
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'OPEN', ?, ?, ?, ?, ?, ?, datetime('now'));
             """,
             (
                 art["url_hash"], art["content_hash"], art["source"], art["language"],
                 art["original_title"], art["english_title"], art["summary"], art["url"],
                 art["sentiment"], art["urgency"], art["department"], art["alert_reason"],
                 art.get("source_type", "NEWS_RSS"), art.get("transcript_status", "NONE"),
-                art.get("transcript_text", ""), art["published_at"],
+                art.get("transcript_text", ""), art.get("location", "India"),
+                art.get("entities", ""), art["published_at"],
             ),
         )
+        if art["urgency"] == "CRITICAL":
+            try:
+                from webhooks import dispatch_alert_webhook
+                dispatch_alert_webhook(art, event_type="CRITICAL_ALERT_CREATED")
+            except Exception:
+                pass
 
     for art in enriched_update:
         if art["urgency"] in ("HIGH", "CRITICAL"):
@@ -495,6 +544,8 @@ def _smart_upsert_items(items: List[Dict[str, str]], language: str) -> Dict[str,
                 source_type = %s,
                 transcript_status = %s,
                 transcript_text = %s,
+                location = %s,
+                entities = %s,
                 published_at = %s,
                 updated_at = NOW()
             WHERE url_hash = %s;
@@ -512,6 +563,8 @@ def _smart_upsert_items(items: List[Dict[str, str]], language: str) -> Dict[str,
                 source_type = ?,
                 transcript_status = ?,
                 transcript_text = ?,
+                location = ?,
+                entities = ?,
                 published_at = ?,
                 updated_at = datetime('now')
             WHERE url_hash = ?;
@@ -520,7 +573,8 @@ def _smart_upsert_items(items: List[Dict[str, str]], language: str) -> Dict[str,
                 art["content_hash"], art["original_title"], art["english_title"], art["summary"],
                 art["sentiment"], art["urgency"], art["department"], art["alert_reason"],
                 art.get("source_type", "NEWS_RSS"), art.get("transcript_status", "NONE"),
-                art.get("transcript_text", ""), art["published_at"], art["url_hash"],
+                art.get("transcript_text", ""), art.get("location", "India"),
+                art.get("entities", ""), art["published_at"], art["url_hash"],
             ),
         )
 
@@ -638,6 +692,8 @@ def analyze_single_youtube_url(url: str, language: str = "en") -> Dict[str, Any]
         "sentiment": enriched["sentiment"],
         "urgency": enriched["urgency"],
         "department": enriched["department"],
+        "location": enriched.get("location", "India"),
+        "entities": enriched.get("entities", ""),
         "transcript_status": transcript_status,
         "transcript_chars": len(transcript_text),
         "action": "NEW" if res["new_count"] else ("UPDATED" if res["updated_count"] else "UNCHANGED"),
