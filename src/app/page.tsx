@@ -17,6 +17,7 @@ import {
   RefreshCw,
   Search,
   Sparkles,
+  Video,
   X,
 } from "lucide-react";
 
@@ -35,6 +36,9 @@ interface Article {
   department: string;
   alert_reason: string;
   alert_status: string;
+  source_type?: string;
+  transcript_status?: string;
+  transcript_text?: string;
   published_at: string;
   created_at: string;
 }
@@ -59,6 +63,7 @@ interface Stats {
   by_language: Record<string, number>;
   by_sentiment: Record<string, number>;
   by_department: Record<string, number>;
+  by_source_type?: Record<string, number>;
   recent_runs?: IngestionRun[];
   last_run: IngestionRun | null;
   lock?: { active: boolean; locked_by: string };
@@ -105,6 +110,11 @@ const LANG_LABEL: Record<string, string> = {
   hi: "Hindi",
   ta: "Tamil",
   pa: "Punjabi",
+};
+
+const SOURCE_TYPE_LABEL: Record<string, string> = {
+  NEWS_RSS: "News RSS",
+  YOUTUBE: "YouTube",
 };
 
 const SENTIMENT_STYLE: Record<string, string> = {
@@ -290,9 +300,14 @@ export default function HomePage() {
   const [runs, setRuns] = useState<IngestionRun[]>([]);
 
   const [langFilter, setLangFilter] = useState<string>("");
+  const [sourceTypeFilter, setSourceTypeFilter] = useState<string>("");
   const [urgencyFilter, setUrgencyFilter] = useState<string>("");
   const [deptFilter, setDeptFilter] = useState<string>("");
   const [search, setSearch] = useState<string>("");
+  const [ytUrl, setYtUrl] = useState<string>("");
+  const [ytLang, setYtLang] = useState<string>("en");
+  const [ytBusy, setYtBusy] = useState(false);
+  const [expandedTranscriptId, setExpandedTranscriptId] = useState<number | null>(null);
 
   const [loading, setLoading] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
@@ -308,6 +323,7 @@ export default function HomePage() {
     try {
       const qs = new URLSearchParams();
       if (langFilter) qs.set("language", langFilter);
+      if (sourceTypeFilter) qs.set("source_type", sourceTypeFilter);
       if (urgencyFilter) qs.set("urgency", urgencyFilter);
       if (deptFilter) qs.set("department", deptFilter);
       if (search.trim()) qs.set("q", search.trim());
@@ -336,7 +352,7 @@ export default function HomePage() {
     } finally {
       setLoading(false);
     }
-  }, [langFilter, urgencyFilter, deptFilter, search]);
+  }, [langFilter, sourceTypeFilter, urgencyFilter, deptFilter, search]);
 
   useEffect(() => {
     loadAll();
@@ -454,6 +470,36 @@ export default function HomePage() {
     if (res.ok) {
       flash(`Alert #${id} marked ${status}.`);
       loadAll();
+    }
+  };
+
+  const handleAnalyzeYouTube = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!ytUrl.trim() || ytBusy) return;
+    setYtBusy(true);
+    try {
+      const res = await fetch("/api/py/youtube/analyze", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ url: ytUrl.trim(), language: ytLang }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        flash(data.detail || "Could not analyze YouTube URL.");
+        return;
+      }
+      const modeLabel =
+        data.transcript_status === "FULL_TRANSCRIPT"
+          ? `Full transcript (${data.transcript_chars} chars)`
+          : "Metadata fallback (captions unavailable/blocked)";
+      flash(`YouTube ${data.action}: "${data.title}" — ${modeLabel}`);
+      setYtUrl("");
+      setSourceTypeFilter("YOUTUBE");
+      await loadAll();
+    } catch {
+      flash("Network error while analyzing YouTube URL.");
+    } finally {
+      setYtBusy(false);
     }
   };
 
@@ -702,21 +748,77 @@ export default function HomePage() {
 
           {view === "feed" && (
             <>
+              {/* Analyze Any Public YouTube URL (Interview Demo Tool) */}
+              <form
+                onSubmit={handleAnalyzeYouTube}
+                className="rounded-2xl border border-rose-500/20 bg-[#0d1424] p-3.5 flex flex-col sm:flex-row items-stretch sm:items-center gap-2.5"
+              >
+                <div className="flex items-center gap-2 text-xs text-rose-300 font-medium shrink-0 px-1">
+                  <Video className="w-4 h-4 text-rose-400" />
+                  <span>YouTube URL</span>
+                </div>
+                <input
+                  value={ytUrl}
+                  onChange={(e) => setYtUrl(e.target.value)}
+                  placeholder="Paste any public YouTube video URL to extract transcript & summarize..."
+                  className="flex-1 px-3 py-2 rounded-xl bg-black/30 border border-white/[0.08] text-xs text-white placeholder-slate-500 focus:outline-none focus:border-rose-400"
+                />
+                <select
+                  value={ytLang}
+                  onChange={(e) => setYtLang(e.target.value)}
+                  className="px-2.5 py-2 rounded-xl bg-black/30 border border-white/[0.08] text-xs text-slate-200 focus:outline-none focus:border-rose-400"
+                >
+                  <option value="en">EN</option>
+                  <option value="hi">HI</option>
+                  <option value="ta">TA</option>
+                  <option value="pa">PA</option>
+                </select>
+                <button
+                  type="submit"
+                  disabled={ytBusy || !ytUrl.trim()}
+                  className="px-3.5 py-2 rounded-xl bg-rose-600 hover:bg-rose-500 text-white text-xs font-semibold shrink-0 cursor-pointer disabled:opacity-50 inline-flex items-center justify-center gap-1.5"
+                >
+                  {ytBusy ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Sparkles className="w-3.5 h-3.5" />}
+                  {ytBusy ? "Analyzing..." : "Analyze"}
+                </button>
+              </form>
+
               <div className="rounded-2xl border border-white/[0.08] bg-[#0d1424] p-4 space-y-3">
-                <div className="flex flex-wrap items-center gap-1.5">
-                  {["", "en", "hi", "ta", "pa"].map((code) => (
-                    <button
-                      key={code || "all"}
-                      onClick={() => setLangFilter(code)}
-                      className={`px-3 py-1.5 rounded-lg text-xs font-medium transition cursor-pointer ${
-                        langFilter === code
-                          ? "bg-sky-500 text-white"
-                          : "bg-white/[0.04] text-slate-400 hover:text-white"
-                      }`}
-                    >
-                      {code ? LANG_LABEL[code] : "All Languages"}
-                    </button>
-                  ))}
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    {["", "en", "hi", "ta", "pa"].map((code) => (
+                      <button
+                        key={code || "all"}
+                        onClick={() => setLangFilter(code)}
+                        className={`px-3 py-1.5 rounded-lg text-xs font-medium transition cursor-pointer ${
+                          langFilter === code
+                            ? "bg-sky-500 text-white"
+                            : "bg-white/[0.04] text-slate-400 hover:text-white"
+                        }`}
+                      >
+                        {code ? LANG_LABEL[code] : "All Languages"}
+                      </button>
+                    ))}
+                  </div>
+                  <div className="flex items-center gap-1.5">
+                    {[
+                      { id: "", label: "All Sources" },
+                      { id: "NEWS_RSS", label: "News RSS" },
+                      { id: "YOUTUBE", label: "YouTube" },
+                    ].map((s) => (
+                      <button
+                        key={s.id || "all-src"}
+                        onClick={() => setSourceTypeFilter(s.id)}
+                        className={`px-2.5 py-1.5 rounded-lg text-xs font-medium transition cursor-pointer ${
+                          sourceTypeFilter === s.id
+                            ? "bg-rose-500/20 text-rose-200 border border-rose-500/35"
+                            : "bg-white/[0.04] text-slate-400 hover:text-white border border-transparent"
+                        }`}
+                      >
+                        {s.label}
+                      </button>
+                    ))}
+                  </div>
                 </div>
                 <div className="grid grid-cols-1 sm:grid-cols-12 gap-2.5">
                   <div className="relative sm:col-span-6">
@@ -771,6 +873,23 @@ export default function HomePage() {
                     >
                       <div className="space-y-2.5">
                         <div className="flex flex-wrap items-center gap-1.5 text-[10px] font-medium">
+                          {a.source_type === "YOUTUBE" && (
+                            <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-rose-500/20 text-rose-200 border border-rose-500/35">
+                              <Video className="w-2.5 h-2.5" />
+                              YouTube
+                            </span>
+                          )}
+                          {a.source_type === "YOUTUBE" && (
+                            <span
+                              className={`px-2 py-0.5 rounded-full border ${
+                                a.transcript_status === "FULL_TRANSCRIPT"
+                                  ? "bg-emerald-500/15 text-emerald-300 border-emerald-500/25"
+                                  : "bg-amber-500/15 text-amber-200 border-amber-500/25"
+                              }`}
+                            >
+                              {a.transcript_status === "FULL_TRANSCRIPT" ? "Transcript" : "Metadata Only"}
+                            </span>
+                          )}
                           <span className="px-2 py-0.5 rounded-full bg-indigo-500/15 text-indigo-300 border border-indigo-500/25">
                             {LANG_LABEL[a.language] || a.language.toUpperCase()}
                           </span>
@@ -795,6 +914,24 @@ export default function HomePage() {
                         <p className="text-xs text-slate-300/90 leading-relaxed line-clamp-3">
                           {a.summary}
                         </p>
+                        {a.transcript_text && (
+                          <div className="space-y-1.5">
+                            <button
+                              type="button"
+                              onClick={() =>
+                                setExpandedTranscriptId(expandedTranscriptId === a.id ? null : a.id)
+                              }
+                              className="text-[11px] font-medium text-emerald-300 hover:text-emerald-200 cursor-pointer"
+                            >
+                              {expandedTranscriptId === a.id ? "Hide Transcript" : "View Transcript"}
+                            </button>
+                            {expandedTranscriptId === a.id && (
+                              <div className="rounded-xl bg-black/35 border border-white/[0.07] p-3 text-[11px] text-slate-300 leading-relaxed max-h-40 overflow-y-auto">
+                                {a.transcript_text}
+                              </div>
+                            )}
+                          </div>
+                        )}
                       </div>
                       <div className="flex items-center justify-between gap-2 pt-3 border-t border-white/[0.06] text-[11px]">
                         <span className="text-slate-400 truncate">{a.source}</span>
@@ -899,7 +1036,13 @@ export default function HomePage() {
                 <RunHistoryChart runs={stats?.recent_runs || []} />
               </div>
 
-              <div className="grid grid-cols-1 md:grid-cols-2 gap-5">
+              <div className="grid grid-cols-1 md:grid-cols-3 gap-5">
+                <BarBreakdown
+                  title="By Source Type"
+                  data={stats?.by_source_type || {}}
+                  colorClass="bg-rose-500"
+                  labelMap={SOURCE_TYPE_LABEL}
+                />
                 <BarBreakdown
                   title="By Language"
                   data={stats?.by_language || {}}

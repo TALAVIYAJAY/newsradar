@@ -71,6 +71,9 @@ def init_db() -> None:
                         department TEXT NOT NULL DEFAULT 'General',
                         alert_reason TEXT NOT NULL DEFAULT '',
                         alert_status TEXT NOT NULL DEFAULT 'OPEN',
+                        source_type TEXT NOT NULL DEFAULT 'NEWS_RSS',
+                        transcript_status TEXT NOT NULL DEFAULT 'NONE',
+                        transcript_text TEXT NOT NULL DEFAULT '',
                         published_at TEXT NOT NULL DEFAULT '',
                         created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
                         updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
@@ -81,6 +84,9 @@ def init_db() -> None:
                     "ALTER TABLE articles ADD COLUMN IF NOT EXISTS alert_status TEXT NOT NULL DEFAULT 'OPEN';",
                     "ALTER TABLE articles ADD COLUMN IF NOT EXISTS content_hash TEXT NOT NULL DEFAULT '';",
                     "ALTER TABLE articles ADD COLUMN IF NOT EXISTS updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW();",
+                    "ALTER TABLE articles ADD COLUMN IF NOT EXISTS source_type TEXT NOT NULL DEFAULT 'NEWS_RSS';",
+                    "ALTER TABLE articles ADD COLUMN IF NOT EXISTS transcript_status TEXT NOT NULL DEFAULT 'NONE';",
+                    "ALTER TABLE articles ADD COLUMN IF NOT EXISTS transcript_text TEXT NOT NULL DEFAULT '';",
                 ):
                     cur.execute(sql)
 
@@ -141,6 +147,9 @@ def init_db() -> None:
                     department TEXT NOT NULL DEFAULT 'General',
                     alert_reason TEXT NOT NULL DEFAULT '',
                     alert_status TEXT NOT NULL DEFAULT 'OPEN',
+                    source_type TEXT NOT NULL DEFAULT 'NEWS_RSS',
+                    transcript_status TEXT NOT NULL DEFAULT 'NONE',
+                    transcript_text TEXT NOT NULL DEFAULT '',
                     published_at TEXT NOT NULL DEFAULT '',
                     created_at TEXT NOT NULL DEFAULT (datetime('now')),
                     updated_at TEXT NOT NULL DEFAULT (datetime('now'))
@@ -151,6 +160,9 @@ def init_db() -> None:
                 "ALTER TABLE articles ADD COLUMN alert_status TEXT NOT NULL DEFAULT 'OPEN';",
                 "ALTER TABLE articles ADD COLUMN content_hash TEXT NOT NULL DEFAULT '';",
                 "ALTER TABLE articles ADD COLUMN updated_at TEXT NOT NULL DEFAULT '';",
+                "ALTER TABLE articles ADD COLUMN source_type TEXT NOT NULL DEFAULT 'NEWS_RSS';",
+                "ALTER TABLE articles ADD COLUMN transcript_status TEXT NOT NULL DEFAULT 'NONE';",
+                "ALTER TABLE articles ADD COLUMN transcript_text TEXT NOT NULL DEFAULT '';",
             ):
                 try:
                     conn.execute(col_sql)

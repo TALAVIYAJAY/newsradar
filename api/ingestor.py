@@ -24,6 +24,11 @@ try:
 except Exception:
     genai = None  # type: ignore[assignment]
 
+try:
+    from youtube_transcript_api import YouTubeTranscriptApi
+except Exception:
+    YouTubeTranscriptApi = None  # type: ignore[assignment]
+
 RSS_FEEDS: List[Dict[str, str]] = [
     {
         "language": "en",
@@ -48,6 +53,34 @@ RSS_FEEDS: List[Dict[str, str]] = [
 ]
 
 FEEDS_BY_LANG = {f["language"]: f for f in RSS_FEEDS}
+
+# Public, unauthenticated YouTube news channel RSS feeds (no API key required)
+YOUTUBE_FEEDS: List[Dict[str, str]] = [
+    {
+        "language": "en",
+        "source": "DD News (YouTube)",
+        "url": "https://www.youtube.com/feeds/videos.xml?channel_id=UCKwucPzHZ7zCUIf7If-Wo1g",
+    },
+    {
+        "language": "hi",
+        "source": "Aaj Tak (YouTube)",
+        "url": "https://www.youtube.com/feeds/videos.xml?channel_id=UCt4t-jeY85JegMlZ-E5UWtA",
+    },
+    {
+        "language": "ta",
+        "source": "Puthiya Thalaimurai (YouTube)",
+        "url": "https://www.youtube.com/feeds/videos.xml?channel_id=UCmyKnNRH0wH-r8I-ceP-dsg",
+    },
+    {
+        "language": "pa",
+        "source": "PTC News (YouTube)",
+        "url": "https://www.youtube.com/feeds/videos.xml?channel_id=UCQLEbraENUGWh6p1Rv664rQ",
+    },
+]
+
+YT_FEEDS_BY_LANG = {f["language"]: f for f in YOUTUBE_FEEDS}
+
+_ATOM_NS = {"atom": "http://www.w3.org/2005/Atom", "yt": "http://www.youtube.com/xml/schemas/2015", "media": "http://search.yahoo.com/mrss/"}
 
 URGENT_KEYWORDS = [
     "emergency", "flood", "cyclone", "fire", "accident", "crash", "protest",
@@ -85,27 +118,145 @@ def _clean_text(raw: str) -> str:
     return re.sub(r"\s+", " ", txt).strip()
 
 
+def _http_get_bytes(url: str, timeout: float = 8.0) -> Optional[bytes]:
+    headers = {"User-Agent": "NewsRadar/1.2 (+https://newsradar-beta.vercel.app)"}
+    try:
+        if httpx is not None:
+            with httpx.Client(timeout=timeout, follow_redirects=True) as client:
+                resp = client.get(url, headers=headers)
+                if resp.status_code != 200:
+                    return None
+                return resp.content
+        import urllib.request
+        req = urllib.request.Request(url, headers=headers)
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            return resp.read()
+    except Exception:
+        return None
+
+
+def extract_youtube_video_id(url: str) -> Optional[str]:
+    """Extracts 11-char YouTube video ID from watch, youtu.be, shorts, live, or embed URLs."""
+    u = (url or "").strip()
+    if re.fullmatch(r"[A-Za-z0-9_-]{11}", u):
+        return u
+    patterns = [
+        r"(?:v=|youtu\.be/|/shorts/|/live/|/embed/)([A-Za-z0-9_-]{11})",
+    ]
+    for pat in patterns:
+        m = re.search(pat, u)
+        if m:
+            return m.group(1)
+    return None
+
+
+def fetch_youtube_transcript(video_id: str, preferred_langs: Optional[List[str]] = None) -> tuple[str, str]:
+    """
+    Best-effort public transcript fetcher using youtube-transcript-api.
+    Supports both v1.x (instance .fetch) and v0.x (classmethod .get_transcript).
+    Returns (transcript_text, status) where status is 'FULL_TRANSCRIPT' or 'METADATA_ONLY'.
+    """
+    if not video_id or YouTubeTranscriptApi is None:
+        return "", "METADATA_ONLY"
+
+    langs = preferred_langs or ["en", "hi", "ta", "pa"]
+    try:
+        segments: Any = None
+        if hasattr(YouTubeTranscriptApi, "get_transcript"):
+            try:
+                segments = YouTubeTranscriptApi.get_transcript(video_id, languages=langs)
+            except Exception:
+                segments = YouTubeTranscriptApi.get_transcript(video_id)
+        else:
+            api = YouTubeTranscriptApi()
+            try:
+                segments = api.fetch(video_id, languages=langs)
+            except Exception:
+                segments = api.fetch(video_id)
+
+        parts: List[str] = []
+        for seg in segments or []:
+            txt = seg.get("text", "") if isinstance(seg, dict) else getattr(seg, "text", "")
+            txt = _clean_text(str(txt))
+            if txt:
+                parts.append(txt)
+        full_text = re.sub(r"\s+", " ", " ".join(parts)).strip()
+        if full_text:
+            return full_text[:4000], "FULL_TRANSCRIPT"
+    except Exception:
+        return "", "METADATA_ONLY"
+    return "", "METADATA_ONLY"
+
+
+def fetch_youtube_for_language(language: str, per_feed: int = 2) -> List[Dict[str, str]]:
+    """Fetches latest public videos from a regional YouTube news channel RSS feed."""
+    feed = YT_FEEDS_BY_LANG.get(language)
+    if not feed:
+        return []
+
+    xml_bytes = _http_get_bytes(feed["url"], timeout=8.0)
+    if not xml_bytes:
+        return []
+
+    items: List[Dict[str, str]] = []
+    try:
+        root = ET.fromstring(xml_bytes)
+        for entry in root.findall("atom:entry", _ATOM_NS)[:per_feed]:
+            title = _clean_text(entry.findtext("atom:title", default="", namespaces=_ATOM_NS))
+            video_id = _clean_text(entry.findtext("yt:videoId", default="", namespaces=_ATOM_NS))
+            link_el = entry.find("atom:link", _ATOM_NS)
+            link = (link_el.attrib.get("href") if link_el is not None else "") or (
+                f"https://www.youtube.com/watch?v={video_id}" if video_id else ""
+            )
+            pub = _clean_text(entry.findtext("atom:published", default="", namespaces=_ATOM_NS))
+            desc = _clean_text(
+                entry.findtext("media:group/media:description", default="", namespaces=_ATOM_NS)
+            )
+            if not title or not link:
+                continue
+
+            if not video_id:
+                video_id = extract_youtube_video_id(link) or ""
+
+            transcript_text, transcript_status = fetch_youtube_transcript(
+                video_id, preferred_langs=[language, "en"]
+            )
+            snippet = (transcript_text[:400] if transcript_text else desc[:400])
+
+            items.append(
+                {
+                    "url_hash": url_hash(link),
+                    "content_hash": content_hash(title, desc[:300] + transcript_status),
+                    "norm_title": normalize_title(title),
+                    "source": feed["source"][:120],
+                    "language": language,
+                    "original_title": title[:300],
+                    "description": snippet,
+                    "url": link,
+                    "published_at": pub[:80],
+                    "source_type": "YOUTUBE",
+                    "transcript_status": transcript_status,
+                    "transcript_text": transcript_text,
+                }
+            )
+    except Exception:
+        return []
+
+    return items
+
+
 def fetch_rss_for_language(language: str, per_feed: int = 4) -> List[Dict[str, str]]:
     """Fetches latest public RSS articles for a single language feed."""
     feed = FEEDS_BY_LANG.get(language)
     if not feed:
         return []
 
-    items: List[Dict[str, str]] = []
-    headers = {"User-Agent": "NewsRadar/1.0 (+https://newsradar-beta.vercel.app)"}
-    try:
-        if httpx is not None:
-            with httpx.Client(timeout=8.0, follow_redirects=True) as client:
-                resp = client.get(feed["url"], headers=headers)
-                if resp.status_code != 200:
-                    return []
-                xml_bytes = resp.content
-        else:
-            import urllib.request
-            req = urllib.request.Request(feed["url"], headers=headers)
-            with urllib.request.urlopen(req, timeout=8.0) as resp:
-                xml_bytes = resp.read()
+    xml_bytes = _http_get_bytes(feed["url"], timeout=8.0)
+    if not xml_bytes:
+        return []
 
+    items: List[Dict[str, str]] = []
+    try:
         root = ET.fromstring(xml_bytes)
         for el in root.findall(".//item")[:per_feed]:
             title = _clean_text(el.findtext("title") or "")
@@ -127,6 +278,9 @@ def fetch_rss_for_language(language: str, per_feed: int = 4) -> List[Dict[str, s
                     "description": desc[:400],
                     "url": link,
                     "published_at": pub[:80],
+                    "source_type": "NEWS_RSS",
+                    "transcript_status": "NONE",
+                    "transcript_text": "",
                 }
             )
     except Exception:
@@ -172,9 +326,10 @@ def analyze_items_with_gemini(items: List[Dict[str, str]]) -> List[Dict[str, Any
         {
             "idx": i,
             "lang": it["language"],
+            "source_type": it.get("source_type", "NEWS_RSS"),
             "source": it["source"],
             "title": it["original_title"],
-            "snippet": it.get("description", "")[:200],
+            "snippet": (it.get("transcript_text") or it.get("description") or "")[:350],
         }
         for i, it in enumerate(items)
     ]
@@ -288,9 +443,10 @@ def _smart_upsert_items(items: List[Dict[str, str]], language: str) -> Dict[str,
             """
             INSERT INTO articles (
                 url_hash, content_hash, source, language, original_title, english_title,
-                summary, url, sentiment, urgency, department, alert_reason, alert_status, published_at
+                summary, url, sentiment, urgency, department, alert_reason, alert_status,
+                source_type, transcript_status, transcript_text, published_at
             )
-            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, 'OPEN', %s)
+            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, 'OPEN', %s, %s, %s, %s)
             ON CONFLICT (url_hash) DO UPDATE SET
                 content_hash = EXCLUDED.content_hash,
                 original_title = EXCLUDED.original_title,
@@ -300,19 +456,25 @@ def _smart_upsert_items(items: List[Dict[str, str]], language: str) -> Dict[str,
                 urgency = EXCLUDED.urgency,
                 department = EXCLUDED.department,
                 alert_reason = EXCLUDED.alert_reason,
+                source_type = EXCLUDED.source_type,
+                transcript_status = EXCLUDED.transcript_status,
+                transcript_text = EXCLUDED.transcript_text,
                 updated_at = NOW();
             """,
             """
             INSERT OR REPLACE INTO articles (
                 url_hash, content_hash, source, language, original_title, english_title,
-                summary, url, sentiment, urgency, department, alert_reason, alert_status, published_at, updated_at
+                summary, url, sentiment, urgency, department, alert_reason, alert_status,
+                source_type, transcript_status, transcript_text, published_at, updated_at
             )
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'OPEN', ?, datetime('now'));
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'OPEN', ?, ?, ?, ?, datetime('now'));
             """,
             (
                 art["url_hash"], art["content_hash"], art["source"], art["language"],
                 art["original_title"], art["english_title"], art["summary"], art["url"],
-                art["sentiment"], art["urgency"], art["department"], art["alert_reason"], art["published_at"],
+                art["sentiment"], art["urgency"], art["department"], art["alert_reason"],
+                art.get("source_type", "NEWS_RSS"), art.get("transcript_status", "NONE"),
+                art.get("transcript_text", ""), art["published_at"],
             ),
         )
 
@@ -330,6 +492,9 @@ def _smart_upsert_items(items: List[Dict[str, str]], language: str) -> Dict[str,
                 urgency = %s,
                 department = %s,
                 alert_reason = %s,
+                source_type = %s,
+                transcript_status = %s,
+                transcript_text = %s,
                 published_at = %s,
                 updated_at = NOW()
             WHERE url_hash = %s;
@@ -344,6 +509,9 @@ def _smart_upsert_items(items: List[Dict[str, str]], language: str) -> Dict[str,
                 urgency = ?,
                 department = ?,
                 alert_reason = ?,
+                source_type = ?,
+                transcript_status = ?,
+                transcript_text = ?,
                 published_at = ?,
                 updated_at = datetime('now')
             WHERE url_hash = ?;
@@ -351,7 +519,8 @@ def _smart_upsert_items(items: List[Dict[str, str]], language: str) -> Dict[str,
             (
                 art["content_hash"], art["original_title"], art["english_title"], art["summary"],
                 art["sentiment"], art["urgency"], art["department"], art["alert_reason"],
-                art["published_at"], art["url_hash"],
+                art.get("source_type", "NEWS_RSS"), art.get("transcript_status", "NONE"),
+                art.get("transcript_text", ""), art["published_at"], art["url_hash"],
             ),
         )
 
@@ -361,6 +530,8 @@ def _smart_upsert_items(items: List[Dict[str, str]], language: str) -> Dict[str,
             "source": a["source"],
             "urgency": a["urgency"],
             "action": "NEW",
+            "source_type": a.get("source_type", "NEWS_RSS"),
+            "transcript_status": a.get("transcript_status", "NONE"),
         }
         for a in enriched_insert[:3]
     ] + [
@@ -369,6 +540,8 @@ def _smart_upsert_items(items: List[Dict[str, str]], language: str) -> Dict[str,
             "source": a["source"],
             "urgency": a["urgency"],
             "action": "UPDATED",
+            "source_type": a.get("source_type", "NEWS_RSS"),
+            "transcript_status": a.get("transcript_status", "NONE"),
         }
         for a in enriched_update[:2]
     ]
@@ -384,16 +557,91 @@ def _smart_upsert_items(items: List[Dict[str, str]], language: str) -> Dict[str,
     }
 
 
-def run_single_language_step(language: str, per_feed: int = 4) -> Dict[str, Any]:
-    """Fetches & smart-upserts ONE language feed (powers live UI progress bar)."""
+def run_single_language_step(
+    language: str, per_feed: int = 4, include_youtube: bool = True
+) -> Dict[str, Any]:
+    """Fetches & smart-upserts News RSS + YouTube RSS for ONE language (powers live UI progress bar)."""
     from db import init_db
 
     init_db()
     start = time.perf_counter()
-    items = fetch_rss_for_language(language, per_feed=per_feed)
-    res = _smart_upsert_items(items, language)
+    news_items = fetch_rss_for_language(language, per_feed=per_feed)
+    yt_items = fetch_youtube_for_language(language, per_feed=2) if include_youtube else []
+    combined = news_items + yt_items
+    res = _smart_upsert_items(combined, language)
+    res["news_fetched"] = len(news_items)
+    res["youtube_fetched"] = len(yt_items)
+    res["transcripts_found"] = sum(
+        1 for y in yt_items if y.get("transcript_status") == "FULL_TRANSCRIPT"
+    )
     res["duration_ms"] = int((time.perf_counter() - start) * 1000)
     return res
+
+
+def analyze_single_youtube_url(url: str, language: str = "en") -> Dict[str, Any]:
+    """
+    On-demand single YouTube video analyzer for live interview demos.
+    Fetches oEmbed title/channel + public transcript (with graceful fallback),
+    runs Gemini enrichment, and upserts into articles.
+    """
+    from db import init_db
+
+    init_db()
+    video_id = extract_youtube_video_id(url)
+    if not video_id:
+        raise ValueError("Invalid YouTube URL. Please paste a valid youtube.com or youtu.be link.")
+
+    canonical_url = f"https://www.youtube.com/watch?v={video_id}"
+    title = f"YouTube Video ({video_id})"
+    author = "YouTube"
+
+    oembed_bytes = _http_get_bytes(
+        f"https://www.youtube.com/oembed?url={quote_plus(canonical_url)}&format=json",
+        timeout=6.0,
+    )
+    if oembed_bytes:
+        try:
+            meta = json.loads(oembed_bytes.decode("utf-8", errors="ignore"))
+            if meta.get("title"):
+                title = _clean_text(str(meta["title"]))[:300]
+            if meta.get("author_name"):
+                author = f"{_clean_text(str(meta['author_name']))} (YouTube)"[:120]
+        except Exception:
+            pass
+
+    transcript_text, transcript_status = fetch_youtube_transcript(
+        video_id, preferred_langs=[language, "en", "hi", "ta", "pa"]
+    )
+    item = {
+        "url_hash": url_hash(canonical_url),
+        "content_hash": content_hash(title, transcript_text[:300] + transcript_status),
+        "norm_title": normalize_title(title),
+        "source": author,
+        "language": language if language in FEEDS_BY_LANG else "en",
+        "original_title": title,
+        "description": transcript_text[:400] if transcript_text else title,
+        "url": canonical_url,
+        "published_at": "",
+        "source_type": "YOUTUBE",
+        "transcript_status": transcript_status,
+        "transcript_text": transcript_text,
+    }
+    res = _smart_upsert_items([item], item["language"])
+    enriched = analyze_items_with_gemini([item])[0]
+    return {
+        "video_id": video_id,
+        "url": canonical_url,
+        "source": author,
+        "title": enriched["english_title"],
+        "original_title": title,
+        "summary": enriched["summary"],
+        "sentiment": enriched["sentiment"],
+        "urgency": enriched["urgency"],
+        "department": enriched["department"],
+        "transcript_status": transcript_status,
+        "transcript_chars": len(transcript_text),
+        "action": "NEW" if res["new_count"] else ("UPDATED" if res["updated_count"] else "UNCHANGED"),
+    }
 
 
 def run_ingestion_cycle(per_feed: int = 4, trigger_source: str = "manual") -> Dict[str, Any]:

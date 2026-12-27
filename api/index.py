@@ -23,6 +23,7 @@ from db import (
     release_ingestion_lock,
 )
 from ingestor import (
+    analyze_single_youtube_url,
     record_manual_run_summary,
     run_ingestion_cycle,
     run_single_language_step,
@@ -72,6 +73,11 @@ class FinalizeRunRequest(BaseModel):
     skipped_count: int = Field(default=0, ge=0)
     alert_count: int = Field(default=0, ge=0)
     duration_ms: int = Field(default=0, ge=0)
+
+
+class AnalyzeYouTubeRequest(BaseModel):
+    url: str = Field(..., min_length=8, max_length=300)
+    language: str = Field(default="en", pattern=r"^(en|hi|ta|pa)$")
 
 
 @app.get("/api/py/health")
@@ -156,12 +162,22 @@ def list_ingestion_runs():
     return {"runs": runs, "lock": get_lock_status()}
 
 
+@app.post("/api/py/youtube/analyze")
+def youtube_analyze(payload: AnalyzeYouTubeRequest):
+    """Analyzes any public YouTube video URL (oEmbed + transcript-with-fallback + Gemini)."""
+    try:
+        return analyze_single_youtube_url(url=payload.url, language=payload.language)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
 @app.get("/api/py/articles")
 def list_articles(
     language: Optional[str] = Query(default=None),
     department: Optional[str] = Query(default=None),
     urgency: Optional[str] = Query(default=None),
     sentiment: Optional[str] = Query(default=None),
+    source_type: Optional[str] = Query(default=None),
     q: Optional[str] = Query(default=None),
     limit: int = Query(default=60, ge=1, le=200),
 ):
@@ -177,6 +193,8 @@ def list_articles(
         rows = [r for r in rows if (r.get("urgency") or "").upper() == urgency.upper()]
     if sentiment:
         rows = [r for r in rows if (r.get("sentiment") or "").upper() == sentiment.upper()]
+    if source_type:
+        rows = [r for r in rows if (r.get("source_type") or "NEWS_RSS").upper() == source_type.upper()]
     if q and q.strip():
         needle = q.strip().lower()
         rows = [
@@ -221,8 +239,8 @@ def update_alert_status(article_id: int, payload: AlertStatusRequest):
 @app.get("/api/py/stats")
 def get_stats():
     rows = fetch_all(
-        "SELECT language, sentiment, urgency, department, alert_status FROM articles;",
-        "SELECT language, sentiment, urgency, department, alert_status FROM articles;",
+        "SELECT language, sentiment, urgency, department, alert_status, source_type FROM articles;",
+        "SELECT language, sentiment, urgency, department, alert_status, source_type FROM articles;",
     )
     runs = fetch_all(
         """
@@ -243,6 +261,7 @@ def get_stats():
     by_lang = dict(Counter(r.get("language") or "en" for r in rows))
     by_sentiment = dict(Counter(r.get("sentiment") or "NEUTRAL" for r in rows))
     by_department = dict(Counter(r.get("department") or "Governance" for r in rows))
+    by_source_type = dict(Counter(r.get("source_type") or "NEWS_RSS" for r in rows))
     open_alerts = sum(
         1
         for r in rows
@@ -254,6 +273,7 @@ def get_stats():
         "by_language": by_lang,
         "by_sentiment": by_sentiment,
         "by_department": by_department,
+        "by_source_type": by_source_type,
         "recent_runs": list(reversed(runs)),
         "last_run": runs[0] if runs else None,
         "lock": get_lock_status(),
