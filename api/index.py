@@ -13,8 +13,20 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 
-from db import execute_write, fetch_all, get_db_mode, init_db
-from ingestor import run_ingestion_cycle
+from db import (
+    acquire_ingestion_lock,
+    execute_write,
+    fetch_all,
+    get_db_mode,
+    get_lock_status,
+    init_db,
+    release_ingestion_lock,
+)
+from ingestor import (
+    record_manual_run_summary,
+    run_ingestion_cycle,
+    run_single_language_step,
+)
 
 load_dotenv(".env.local")
 load_dotenv()
@@ -22,10 +34,10 @@ load_dotenv()
 app = FastAPI(
     title="NewsRadar API",
     description=(
-        "24/7 Multilingual News Monitoring Platform — live RSS ingestion across "
-        "English, Hindi, Tamil & Punjabi with Gemini translation, sentiment, urgency alerts & SQLite/Neon auto-switching."
+        "24/7 Multilingual News Monitoring Platform with smart upsert deduplication, "
+        "DB lock protection, real-time step streaming, and SQLite/Neon auto-switching."
     ),
-    version="1.0.0",
+    version="1.1.0",
     docs_url="/api/py/docs",
     openapi_url="/api/py/openapi.json",
 )
@@ -53,12 +65,21 @@ class AlertStatusRequest(BaseModel):
     alert_status: str = Field(..., pattern=r"^(OPEN|ACKNOWLEDGED|ESCALATED)$")
 
 
+class FinalizeRunRequest(BaseModel):
+    fetched_count: int = Field(default=0, ge=0)
+    new_count: int = Field(default=0, ge=0)
+    updated_count: int = Field(default=0, ge=0)
+    skipped_count: int = Field(default=0, ge=0)
+    alert_count: int = Field(default=0, ge=0)
+    duration_ms: int = Field(default=0, ge=0)
+
+
 @app.get("/api/py/health")
 def health_check():
     return {
         "status": "healthy",
         "service": "NewsRadar",
-        "version": "1.0.0",
+        "version": "1.1.0",
         "db_mode": get_db_mode(),
         "has_gemini_key": bool(os.getenv("GEMINI_API_KEY")),
         "languages": ["en", "hi", "ta", "pa"],
@@ -66,18 +87,73 @@ def health_check():
 
 
 @app.post("/api/py/ingest/run")
-def trigger_ingestion(per_feed: int = Query(default=4, ge=1, le=10)):
-    """Scrapes EN/HI/TA/PA news RSS feeds, translates & classifies via Gemini, stores new articles."""
-    return run_ingestion_cycle(per_feed=per_feed)
+def trigger_ingestion(
+    per_feed: int = Query(default=4, ge=1, le=10),
+    source: str = Query(default="manual", pattern=r"^(cron|manual)$"),
+):
+    """Atomic full ingestion cycle across EN/HI/TA/PA with DB lock & smart upsert."""
+    result = run_ingestion_cycle(per_feed=per_feed, trigger_source=source)
+    if result.get("status") == "LOCKED":
+        return JSONResponse(status_code=409, content=result)
+    return result
+
+
+@app.post("/api/py/ingest/lock/acquire")
+def lock_acquire(source: str = Query(default="manual", pattern=r"^(cron|manual)$")):
+    if not acquire_ingestion_lock(source):
+        return JSONResponse(
+            status_code=409,
+            content={"acquired": False, "detail": "Another ingestion run is currently active."},
+        )
+    return {"acquired": True, "source": source}
+
+
+@app.post("/api/py/ingest/step")
+def ingest_language_step(
+    language: str = Query(..., pattern=r"^(en|hi|ta|pa)$"),
+    per_feed: int = Query(default=4, ge=1, le=10),
+):
+    """Single language step powering the real-time live demo progress bar."""
+    return run_single_language_step(language=language, per_feed=per_feed)
+
+
+@app.post("/api/py/ingest/finalize")
+def ingest_finalize(payload: FinalizeRunRequest):
+    """Logs the completed manual step-by-step run and releases the DB lock."""
+    try:
+        run = record_manual_run_summary(
+            fetched_count=payload.fetched_count,
+            new_count=payload.new_count,
+            updated_count=payload.updated_count,
+            skipped_count=payload.skipped_count,
+            alert_count=payload.alert_count,
+            duration_ms=payload.duration_ms,
+            trigger_source="manual",
+        )
+        return {"recorded": True, "run": run}
+    finally:
+        release_ingestion_lock()
 
 
 @app.get("/api/py/ingest/runs")
 def list_ingestion_runs():
     runs = fetch_all(
-        "SELECT id, status, fetched_count, new_count, alert_count, languages, duration_ms, created_at FROM ingestion_runs ORDER BY id DESC LIMIT 20;",
-        "SELECT id, status, fetched_count, new_count, alert_count, languages, duration_ms, created_at FROM ingestion_runs ORDER BY id DESC LIMIT 20;",
+        """
+        SELECT id, status, trigger_source, fetched_count, new_count, updated_count,
+               skipped_count, alert_count, languages, duration_ms, created_at
+        FROM ingestion_runs
+        ORDER BY id DESC
+        LIMIT 20;
+        """,
+        """
+        SELECT id, status, trigger_source, fetched_count, new_count, updated_count,
+               skipped_count, alert_count, languages, duration_ms, created_at
+        FROM ingestion_runs
+        ORDER BY id DESC
+        LIMIT 20;
+        """,
     )
-    return {"runs": runs}
+    return {"runs": runs, "lock": get_lock_status()}
 
 
 @app.get("/api/py/articles")
@@ -93,7 +169,6 @@ def list_articles(
         "SELECT * FROM articles ORDER BY id DESC LIMIT 250;",
         "SELECT * FROM articles ORDER BY id DESC LIMIT 250;",
     )
-
     if language:
         rows = [r for r in rows if (r.get("language") or "").lower() == language.lower()]
     if department:
@@ -113,7 +188,6 @@ def list_articles(
             or needle in (r.get("source") or "").lower()
             or needle in (r.get("department") or "").lower()
         ]
-
     return {"articles": rows[:limit], "total": len(rows)}
 
 
@@ -136,7 +210,6 @@ def update_alert_status(article_id: int, payload: AlertStatusRequest):
     )
     if not rows:
         raise HTTPException(status_code=404, detail=f"Article #{article_id} not found.")
-
     execute_write(
         "UPDATE articles SET alert_status = %s WHERE id = %s;",
         "UPDATE articles SET alert_status = ? WHERE id = ?;",
@@ -147,12 +220,26 @@ def update_alert_status(article_id: int, payload: AlertStatusRequest):
 
 @app.get("/api/py/stats")
 def get_stats():
-    rows = fetch_all("SELECT language, sentiment, urgency, department, alert_status FROM articles;", "SELECT language, sentiment, urgency, department, alert_status FROM articles;")
-    runs = fetch_all(
-        "SELECT id, status, fetched_count, new_count, alert_count, duration_ms, created_at FROM ingestion_runs ORDER BY id DESC LIMIT 1;",
-        "SELECT id, status, fetched_count, new_count, alert_count, duration_ms, created_at FROM ingestion_runs ORDER BY id DESC LIMIT 1;",
+    rows = fetch_all(
+        "SELECT language, sentiment, urgency, department, alert_status FROM articles;",
+        "SELECT language, sentiment, urgency, department, alert_status FROM articles;",
     )
-
+    runs = fetch_all(
+        """
+        SELECT id, status, trigger_source, fetched_count, new_count, updated_count,
+               skipped_count, alert_count, duration_ms, created_at
+        FROM ingestion_runs
+        ORDER BY id DESC
+        LIMIT 8;
+        """,
+        """
+        SELECT id, status, trigger_source, fetched_count, new_count, updated_count,
+               skipped_count, alert_count, duration_ms, created_at
+        FROM ingestion_runs
+        ORDER BY id DESC
+        LIMIT 8;
+        """,
+    )
     by_lang = dict(Counter(r.get("language") or "en" for r in rows))
     by_sentiment = dict(Counter(r.get("sentiment") or "NEUTRAL" for r in rows))
     by_department = dict(Counter(r.get("department") or "Governance" for r in rows))
@@ -161,13 +248,14 @@ def get_stats():
         for r in rows
         if r.get("urgency") in ("HIGH", "CRITICAL") and (r.get("alert_status") or "OPEN") == "OPEN"
     )
-
     return {
         "total_articles": len(rows),
         "open_alerts": open_alerts,
         "by_language": by_lang,
         "by_sentiment": by_sentiment,
         "by_department": by_department,
+        "recent_runs": list(reversed(runs)),
         "last_run": runs[0] if runs else None,
+        "lock": get_lock_status(),
         "db_mode": get_db_mode(),
     }

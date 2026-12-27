@@ -1,8 +1,8 @@
-name: 24/7 Multilingual News Ingestion
+name: 24/7 Multilingual News Ingestion (Every 6 Hours)
 
 on:
   schedule:
-    - cron: "*/30 * * * *"
+    - cron: "0 */6 * * *"
   workflow_dispatch:
 
 jobs:
@@ -11,4 +11,4 @@ jobs:
     steps:
       - name: Run NewsRadar live RSS + Gemini ingestion
         run: |
-          curl -fsSL -X POST "https://newsradar-beta.vercel.app/api/py/ingest/run?per_feed=4" | tee result.json
+          curl -fsSL -X POST "https://newsradar-beta.vercel.app/api/py/ingest/run?per_feed=4&source=cron" | tee result.json
