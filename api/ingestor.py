@@ -608,6 +608,7 @@ def _smart_upsert_items(items: List[Dict[str, str]], language: str) -> Dict[str,
         "skipped_count": skipped_count,
         "alert_count": alert_count,
         "previews": previews,
+        "enriched_items": enriched,
     }
 
 
@@ -681,7 +682,10 @@ def analyze_single_youtube_url(url: str, language: str = "en") -> Dict[str, Any]
         "transcript_text": transcript_text,
     }
     res = _smart_upsert_items([item], item["language"])
-    enriched = analyze_items_with_gemini([item])[0]
+    if res.get("enriched_items"):
+        enriched = res["enriched_items"][0]
+    else:
+        enriched = analyze_items_with_gemini([item])[0]
     return {
         "video_id": video_id,
         "url": canonical_url,

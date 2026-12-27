@@ -296,9 +296,10 @@ def execute_write(
         with psycopg.connect(get_database_url(), row_factory=dict_row) as conn:
             with conn.cursor() as cur:
                 cur.execute(sql_pg, params)
-                row = cur.fetchone()
+                row = cur.fetchone() if cur.description is not None else None
+                rowcount = cur.rowcount
             conn.commit()
-            return dict(row) if row else None
+            return dict(row) if row else {"rowcount": rowcount}
     with sqlite3.connect(get_sqlite_path()) as conn:
         conn.row_factory = sqlite3.Row
         cur = conn.execute(sql_sqlite, params)
