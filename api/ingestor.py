@@ -21,8 +21,10 @@ except Exception:
 
 try:
     from google import genai
+    from google.genai import types as genai_types
 except Exception:
     genai = None  # type: ignore[assignment]
+    genai_types = None  # type: ignore[assignment]
 
 try:
     from youtube_transcript_api import YouTubeTranscriptApi
@@ -633,13 +635,77 @@ def run_single_language_step(
     return res
 
 
+def analyze_youtube_with_gemini_direct(
+    canonical_url: str, title: str, language: str = "en"
+) -> Optional[Dict[str, Any]]:
+    """
+    Passes a public YouTube URL directly to Gemini via types.Part.from_uri().
+    Google fetches the video natively, bypassing Vercel cloud-IP caption blocks!
+    Returns enriched metadata + transcript text, or None if unavailable.
+    """
+    api_key = os.getenv("GEMINI_API_KEY")
+    if not api_key or genai is None or genai_types is None:
+        return None
+
+    prompt = f"""Analyze this public YouTube video (expected language: {language}, title hint: "{title}").
+Listen to the speech and watch key visuals. Return ONLY a valid JSON object (no markdown fences):
+{{
+  "english_title": "Clear descriptive English title",
+  "summary": "2-3 concise sentences summarizing what the video explains or reports.",
+  "transcript": "Key spoken transcript or detailed English/original narration summary (max 2500 chars).",
+  "sentiment": "POSITIVE" | "NEUTRAL" | "NEGATIVE",
+  "urgency": "LOW" | "MEDIUM" | "HIGH" | "CRITICAL",
+  "department": "Health" | "Transport" | "Law & Order" | "Infrastructure" | "Education" | "Finance" | "Governance",
+  "location": "Primary city/state/country mentioned, or India if general",
+  "entities": "Comma-separated key concepts, agencies, or topics (max 4)",
+  "alert_reason": "Short reason if urgency is HIGH or CRITICAL, else empty string"
+}}"""
+
+    try:
+        client = genai.Client(api_key=api_key)
+        video_part = genai_types.Part.from_uri(
+            file_uri=canonical_url,
+            mime_type="video/mp4",
+        )
+        for model_name in ("gemini-2.5-flash", "gemini-2.5-flash-lite"):
+            try:
+                resp = client.models.generate_content(
+                    model=model_name,
+                    contents=[video_part, prompt],
+                )
+                raw = re.sub(
+                    r"^```json\s*|\s*```$",
+                    "",
+                    (resp.text or "").strip(),
+                    flags=re.IGNORECASE,
+                )
+                parsed = json.loads(raw)
+                if isinstance(parsed, dict) and parsed.get("summary"):
+                    return {
+                        "english_title": str(parsed.get("english_title") or title)[:300],
+                        "summary": str(parsed.get("summary") or title)[:600],
+                        "transcript": str(parsed.get("transcript") or "")[:3500],
+                        "sentiment": str(parsed.get("sentiment") or "NEUTRAL").upper(),
+                        "urgency": str(parsed.get("urgency") or "LOW").upper(),
+                        "department": str(parsed.get("department") or "Governance"),
+                        "location": str(parsed.get("location") or "India")[:80],
+                        "entities": str(parsed.get("entities") or "")[:200],
+                        "alert_reason": str(parsed.get("alert_reason") or "")[:250],
+                    }
+            except Exception:
+                continue
+    except Exception:
+        return None
+    return None
+
+
 def analyze_single_youtube_url(url: str, language: str = "en") -> Dict[str, Any]:
     """
     On-demand single YouTube video analyzer for live interview demos.
-    Fetches oEmbed title/channel + public transcript (with graceful fallback),
-    runs Gemini enrichment, and upserts into articles.
+    1) Tries Gemini native YouTube URL analysis first (bypasses Vercel IP blocks!).
+    2) Falls back to youtube-transcript-api captions, then oEmbed metadata.
     """
-    from db import init_db
+    from db import execute_write, init_db
 
     init_db()
     video_id = extract_youtube_video_id(url)
@@ -649,6 +715,7 @@ def analyze_single_youtube_url(url: str, language: str = "en") -> Dict[str, Any]
     canonical_url = f"https://www.youtube.com/watch?v={video_id}"
     title = f"YouTube Video ({video_id})"
     author = "YouTube"
+    lang = language if language in FEEDS_BY_LANG else "en"
 
     oembed_bytes = _http_get_bytes(
         f"https://www.youtube.com/oembed?url={quote_plus(canonical_url)}&format=json",
@@ -664,15 +731,82 @@ def analyze_single_youtube_url(url: str, language: str = "en") -> Dict[str, Any]
         except Exception:
             pass
 
+    uh = url_hash(canonical_url)
+
+    # Path 1: Gemini native YouTube video understanding (works on Vercel!)
+    direct = analyze_youtube_with_gemini_direct(canonical_url, title, lang)
+    if direct:
+        transcript_text = direct["transcript"]
+        transcript_status = "FULL_TRANSCRIPT"
+        ch = content_hash(title, "GEMINI_DIRECT|" + direct["summary"][:200])
+        execute_write(
+            """
+            INSERT INTO articles (
+                url_hash, content_hash, source, language, original_title, english_title,
+                summary, url, sentiment, urgency, department, alert_reason, alert_status,
+                source_type, transcript_status, transcript_text, location, entities, published_at
+            )
+            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, 'OPEN', 'YOUTUBE', %s, %s, %s, %s, '')
+            ON CONFLICT (url_hash) DO UPDATE SET
+                content_hash = EXCLUDED.content_hash,
+                source = EXCLUDED.source,
+                original_title = EXCLUDED.original_title,
+                english_title = EXCLUDED.english_title,
+                summary = EXCLUDED.summary,
+                sentiment = EXCLUDED.sentiment,
+                urgency = EXCLUDED.urgency,
+                department = EXCLUDED.department,
+                alert_reason = EXCLUDED.alert_reason,
+                source_type = 'YOUTUBE',
+                transcript_status = EXCLUDED.transcript_status,
+                transcript_text = EXCLUDED.transcript_text,
+                location = EXCLUDED.location,
+                entities = EXCLUDED.entities,
+                updated_at = NOW();
+            """,
+            """
+            INSERT OR REPLACE INTO articles (
+                url_hash, content_hash, source, language, original_title, english_title,
+                summary, url, sentiment, urgency, department, alert_reason, alert_status,
+                source_type, transcript_status, transcript_text, location, entities, published_at, updated_at
+            )
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'OPEN', 'YOUTUBE', ?, ?, ?, ?, '', datetime('now'));
+            """,
+            (
+                uh, ch, author, lang, title, direct["english_title"], direct["summary"],
+                canonical_url, direct["sentiment"], direct["urgency"], direct["department"],
+                direct["alert_reason"], transcript_status, transcript_text,
+                direct["location"], direct["entities"],
+            ),
+        )
+        return {
+            "video_id": video_id,
+            "url": canonical_url,
+            "source": author,
+            "title": direct["english_title"],
+            "original_title": title,
+            "summary": direct["summary"],
+            "sentiment": direct["sentiment"],
+            "urgency": direct["urgency"],
+            "department": direct["department"],
+            "location": direct["location"],
+            "entities": direct["entities"],
+            "transcript_status": transcript_status,
+            "transcript_chars": len(transcript_text),
+            "analysis_engine": "gemini_native_video",
+            "action": "UPDATED",
+        }
+
+    # Path 2: Fallback to youtube-transcript-api + metadata
     transcript_text, transcript_status = fetch_youtube_transcript(
-        video_id, preferred_langs=[language, "en", "hi", "ta", "pa"]
+        video_id, preferred_langs=[lang, "en", "hi", "ta", "pa"]
     )
     item = {
-        "url_hash": url_hash(canonical_url),
+        "url_hash": uh,
         "content_hash": content_hash(title, transcript_text[:300] + transcript_status),
         "norm_title": normalize_title(title),
         "source": author,
-        "language": language if language in FEEDS_BY_LANG else "en",
+        "language": lang,
         "original_title": title,
         "description": transcript_text[:400] if transcript_text else title,
         "url": canonical_url,
@@ -700,6 +834,7 @@ def analyze_single_youtube_url(url: str, language: str = "en") -> Dict[str, Any]
         "entities": enriched.get("entities", ""),
         "transcript_status": transcript_status,
         "transcript_chars": len(transcript_text),
+        "analysis_engine": "transcript_api_fallback",
         "action": "NEW" if res["new_count"] else ("UPDATED" if res["updated_count"] else "UNCHANGED"),
     }
 
