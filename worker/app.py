@@ -31,15 +31,23 @@ NEWSRADAR_API_URL = os.getenv(
 )
 
 app = FastAPI(title="NewsRadar ffmpeg + TinyASR Worker", version="1.0.0")
+MODEL_PACK_BY_LANG = {
+    "en": "en-es-it-pt",
+    "hi": "hi-mr-ur",
+    "ta": "ta-te-kn-ml",
+    "pa": "gu-bn-pa-si-or-as",
+}
+
 _MODEL_CACHE: Dict[str, object] = {}
 
 
 def _get_model(language: str):
     if TinyASRModel is None:
         raise RuntimeError("tinyasr package is not installed in this environment.")
-    if language not in _MODEL_CACHE:
-        _MODEL_CACHE[language] = TinyASRModel(language, threads=2)
-    return _MODEL_CACHE[language]
+    pack_id = MODEL_PACK_BY_LANG.get(language, "en-es-it-pt")
+    if pack_id not in _MODEL_CACHE:
+        _MODEL_CACHE[pack_id] = TinyASRModel(pack_id, threads=2)
+    return _MODEL_CACHE[pack_id]
 
 
 def _extract_wav_from_file(input_path: str, output_wav: str, max_seconds: int = 90) -> None:
