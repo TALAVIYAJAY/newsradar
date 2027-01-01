@@ -10,6 +10,8 @@ import {
   ExternalLink,
   Globe,
   Layers,
+  LayoutGrid,
+  List,
   Loader2,
   MapPin,
   Newspaper,
@@ -24,8 +26,9 @@ import {
   X,
 } from "lucide-react";
 
-type View = "feed" | "database" | "alerts" | "sources" | "analytics";
-type DbSubTab = "articles" | "runs" | "webhooks";
+type View = "stories" | "analytics" | "sources";
+type StoriesMode = "cards" | "table";
+type LogsSubTab = "runs" | "webhooks";
 
 interface Article {
   id: number;
@@ -371,14 +374,14 @@ const INITIAL_PROGRESS: LiveProgress = {
 };
 
 export default function HomePage() {
-  const [view, setView] = useState<View>("feed");
-  const [dbSubTab, setDbSubTab] = useState<DbSubTab>("articles");
+  const [view, setView] = useState<View>("stories");
+  const [storiesMode, setStoriesMode] = useState<StoriesMode>("cards");
+  const [logsTab, setLogsTab] = useState<LogsSubTab>("runs");
+  const [urgentOnly, setUrgentOnly] = useState(false);
   const [health, setHealth] = useState<Health>({ status: "checking" });
   const [stats, setStats] = useState<Stats | null>(null);
   const [sourcesData, setSourcesData] = useState<SourcesPayload | null>(null);
   const [articles, setArticles] = useState<Article[]>([]);
-  const [allArticles, setAllArticles] = useState<Article[]>([]);
-  const [alerts, setAlerts] = useState<Article[]>([]);
   const [runs, setRuns] = useState<IngestionRun[]>([]);
   const [webhookLogs, setWebhookLogs] = useState<WebhookLog[]>([]);
   const [searchMode, setSearchMode] = useState<string>("sql_filter");
@@ -388,7 +391,6 @@ export default function HomePage() {
   const [urgencyFilter, setUrgencyFilter] = useState("");
   const [locationFilter, setLocationFilter] = useState("");
   const [search, setSearch] = useState("");
-  const [dbSearch, setDbSearch] = useState("");
   const [selectedArticle, setSelectedArticle] = useState<Article | null>(null);
 
   const [ytUrl, setYtUrl] = useState("");
@@ -414,19 +416,16 @@ export default function HomePage() {
       if (locationFilter) qs.set("location", locationFilter);
       if (search.trim()) qs.set("q", search.trim());
 
-      const [hRes, sRes, srcRes, aRes, allARes, alRes, rRes, wRes] = await Promise.all([
+      const [hRes, sRes, srcRes, aRes, rRes, wRes] = await Promise.all([
         fetch("/api/py/health"),
         fetch("/api/py/stats"),
         fetch("/api/py/sources"),
         fetch(`/api/py/articles?${qs.toString()}`),
-        fetch("/api/py/articles?limit=200"),
-        fetch("/api/py/alerts"),
         fetch("/api/py/ingest/runs"),
         fetch("/api/py/alerts/webhooks"),
       ]);
-      const [hJ, sJ, srcJ, aJ, allAJ, alJ, rJ, wJ] = await Promise.all([
-        hRes.json(), sRes.json(), srcRes.json(), aRes.json(),
-        allARes.json(), alRes.json(), rRes.json(), wRes.json(),
+      const [hJ, sJ, srcJ, aJ, rJ, wJ] = await Promise.all([
+        hRes.json(), sRes.json(), srcRes.json(), aRes.json(), rRes.json(), wRes.json(),
       ]);
 
       setHealth(hJ);
@@ -436,8 +435,6 @@ export default function HomePage() {
         setArticles(aJ.articles || []);
         setSearchMode(aJ.search_mode || "sql_filter");
       }
-      if (allARes.ok) setAllArticles(allAJ.articles || []);
-      if (alRes.ok) setAlerts(alJ.alerts || []);
       if (rRes.ok) setRuns(rJ.runs || []);
       if (wRes.ok) setWebhookLogs(wJ.webhooks || []);
     } finally {
@@ -562,7 +559,8 @@ export default function HomePage() {
       body: JSON.stringify({ alert_status: status }),
     });
     if (res.ok) {
-      flash(`Alert #${id} marked ${status}.`);
+      flash(`Story #${id} marked ${status}.`);
+      setSelectedArticle((prev) => (prev && prev.id === id ? { ...prev, alert_status: status } : prev));
       loadAll();
     }
   };
@@ -578,7 +576,8 @@ export default function HomePage() {
       });
       const data = await res.json();
       if (res.ok) {
-        flash(`Webhook ${data.delivery_status} (HMAC-SHA256 logged in Database → Webhooks).`);
+        flash(`Webhook ${data.delivery_status} (HMAC-SHA256 logged).`);
+        setLogsTab("webhooks");
         loadAll();
       }
     } finally {
@@ -592,25 +591,16 @@ export default function HomePage() {
     icon: React.ComponentType<{ className?: string }>;
     badge?: number;
   }> = [
-    { id: "feed", label: "Live Feed", icon: Newspaper },
-    { id: "database", label: "Database", icon: Database },
-    { id: "alerts", label: "Alerts", icon: AlertTriangle, badge: stats?.open_alerts || 0 },
-    { id: "sources", label: "Sources", icon: Layers },
+    { id: "stories", label: "Stories", icon: Newspaper, badge: stats?.open_alerts || 0 },
     { id: "analytics", label: "Analytics", icon: BarChart3 },
+    { id: "sources", label: "Sources & Logs", icon: Layers },
   ];
 
   const locations = Object.keys(stats?.by_location || {});
   const storage = stats?.storage;
-  const filteredDbArticles = allArticles.filter((a) => {
-    if (!dbSearch.trim()) return true;
-    const q = dbSearch.toLowerCase();
-    return (
-      (a.english_title || "").toLowerCase().includes(q) ||
-      (a.source || "").toLowerCase().includes(q) ||
-      (a.location || "").toLowerCase().includes(q) ||
-      cleanDomain(a.url).includes(q)
-    );
-  });
+  const visibleStories = urgentOnly
+    ? articles.filter((a) => a.urgency === "HIGH" || a.urgency === "CRITICAL")
+    : articles;
 
   return (
     <div className="min-h-screen flex bg-[#f4f8ff] text-slate-900 relative overflow-x-hidden">
@@ -746,8 +736,8 @@ export default function HomePage() {
             </section>
           )}
 
-          {/* 1. LIVE FEED */}
-          {view === "feed" && (
+          {/* 1. STORIES (UNIFIED FEED + DB TABLE + ALERTS) */}
+          {view === "stories" && (
             <>
               <form onSubmit={handleAnalyzeYouTube} className="rounded-2xl border border-blue-100 bg-white/90 p-3 shadow-sm flex flex-col sm:flex-row items-stretch sm:items-center gap-2">
                 <div className="flex items-center gap-1.5 text-xs font-semibold text-blue-700 px-1.5 shrink-0">
@@ -786,23 +776,49 @@ export default function HomePage() {
                         {code ? LANG_LABEL[code] : "All"}
                       </button>
                     ))}
+                    <button
+                      onClick={() => setUrgentOnly(!urgentOnly)}
+                      className={`inline-flex items-center gap-1 px-3 py-1.5 rounded-lg text-xs font-semibold cursor-pointer transition ${
+                        urgentOnly
+                          ? "bg-rose-600 text-white"
+                          : "bg-rose-50 text-rose-700 border border-rose-200 hover:bg-rose-100"
+                      }`}
+                    >
+                      <AlertTriangle className="w-3 h-3" /> Urgent Only
+                    </button>
                   </div>
-                  <div className="flex gap-1.5">
-                    {[{ id: "", label: "All Types" }, { id: "NEWS_RSS", label: "News" }, { id: "YOUTUBE", label: "YouTube" }].map((s) => (
+
+                  <div className="flex items-center gap-1.5">
+                    <div className="inline-flex rounded-lg border border-blue-100 bg-blue-50/60 p-0.5">
                       <button
-                        key={s.id || "t"}
-                        onClick={() => setSourceTypeFilter(s.id)}
-                        className={`px-2.5 py-1.5 rounded-lg text-xs font-medium cursor-pointer transition ${
-                          sourceTypeFilter === s.id ? "bg-sky-100 text-blue-700 border border-blue-200" : "bg-slate-100 text-slate-600 hover:bg-slate-200"
+                        onClick={() => setStoriesMode("cards")}
+                        className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-md text-xs font-medium cursor-pointer ${
+                          storiesMode === "cards" ? "bg-white text-blue-700 shadow-xs" : "text-slate-500"
                         }`}
                       >
-                        {s.label}
+                        <LayoutGrid className="w-3.5 h-3.5" /> Cards
                       </button>
-                    ))}
+                      <button
+                        onClick={() => setStoriesMode("table")}
+                        className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-md text-xs font-medium cursor-pointer ${
+                          storiesMode === "table" ? "bg-white text-blue-700 shadow-xs" : "text-slate-500"
+                        }`}
+                      >
+                        <List className="w-3.5 h-3.5" /> Table
+                      </button>
+                    </div>
+                    <button
+                      onClick={() => exportArticlesCsv(visibleStories)}
+                      disabled={visibleStories.length === 0}
+                      className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold cursor-pointer disabled:opacity-50"
+                    >
+                      <Download className="w-3.5 h-3.5" /> CSV
+                    </button>
                   </div>
                 </div>
+
                 <div className="grid grid-cols-1 sm:grid-cols-12 gap-2">
-                  <div className="relative sm:col-span-6">
+                  <div className="relative sm:col-span-5">
                     <Search className="w-4 h-4 text-slate-400 absolute left-3 top-2.5" />
                     <input
                       value={search}
@@ -816,7 +832,12 @@ export default function HomePage() {
                       </span>
                     )}
                   </div>
-                  <select value={urgencyFilter} onChange={(e) => setUrgencyFilter(e.target.value)} className="sm:col-span-3 px-3 py-2 rounded-xl bg-slate-50 border border-slate-200 text-xs text-slate-700 focus:outline-none focus:border-blue-500">
+                  <select value={sourceTypeFilter} onChange={(e) => setSourceTypeFilter(e.target.value)} className="sm:col-span-2 px-3 py-2 rounded-xl bg-slate-50 border border-slate-200 text-xs text-slate-700 focus:outline-none focus:border-blue-500">
+                    <option value="">All Types</option>
+                    <option value="NEWS_RSS">News RSS</option>
+                    <option value="YOUTUBE">YouTube</option>
+                  </select>
+                  <select value={urgencyFilter} onChange={(e) => setUrgencyFilter(e.target.value)} className="sm:col-span-2 px-3 py-2 rounded-xl bg-slate-50 border border-slate-200 text-xs text-slate-700 focus:outline-none focus:border-blue-500">
                     <option value="">All Urgencies</option>
                     <option value="CRITICAL">Critical</option>
                     <option value="HIGH">High</option>
@@ -830,15 +851,15 @@ export default function HomePage() {
                 </div>
               </div>
 
-              {articles.length === 0 ? (
+              {visibleStories.length === 0 ? (
                 <div className="rounded-3xl border border-dashed border-blue-200 bg-white/80 p-12 text-center space-y-2">
                   <Globe className="w-8 h-8 text-blue-400 mx-auto" />
-                  <p className="text-sm font-semibold text-slate-800">No articles yet</p>
-                  <p className="text-xs text-slate-500">Click <strong>Fetch Live Now</strong> to pull fresh EN, HI, TA &amp; PA updates.</p>
+                  <p className="text-sm font-semibold text-slate-800">No stories match</p>
+                  <p className="text-xs text-slate-500">Click <strong>Fetch Live Now</strong> or adjust your filters.</p>
                 </div>
-              ) : (
+              ) : storiesMode === "cards" ? (
                 <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-                  {articles.map((a) => (
+                  {visibleStories.map((a) => (
                     <article
                       key={a.id}
                       onClick={() => setSelectedArticle(a)}
@@ -878,54 +899,7 @@ export default function HomePage() {
                     </article>
                   ))}
                 </div>
-              )}
-            </>
-          )}
-
-          {/* 2. DATABASE EXPLORER (DEDICATED EXTRACTED DATA VIEW) */}
-          {view === "database" && (
-            <div className="space-y-4">
-              <div className="rounded-2xl border border-blue-100 bg-white/90 p-3.5 shadow-sm flex flex-wrap items-center justify-between gap-3">
-                <div className="flex gap-1.5">
-                  {([
-                    { id: "articles", label: `Articles (${allArticles.length})` },
-                    { id: "runs", label: `Runs (${runs.length})` },
-                    { id: "webhooks", label: `Webhooks (${webhookLogs.length})` },
-                  ] as Array<{ id: DbSubTab; label: string }>).map((tab) => (
-                    <button
-                      key={tab.id}
-                      onClick={() => setDbSubTab(tab.id)}
-                      className={`px-3.5 py-1.5 rounded-xl text-xs font-semibold cursor-pointer transition ${
-                        dbSubTab === tab.id ? "bg-blue-600 text-white" : "bg-blue-50 text-slate-600 hover:bg-blue-100"
-                      }`}
-                    >
-                      {tab.label}
-                    </button>
-                  ))}
-                </div>
-                {dbSubTab === "articles" && (
-                  <div className="flex items-center gap-2">
-                    <div className="relative">
-                      <Search className="w-3.5 h-3.5 text-slate-400 absolute left-2.5 top-2" />
-                      <input
-                        value={dbSearch}
-                        onChange={(e) => setDbSearch(e.target.value)}
-                        placeholder="Filter rows..."
-                        className="pl-8 pr-3 py-1.5 rounded-xl bg-slate-50 border border-slate-200 text-xs text-slate-900 placeholder-slate-400 focus:outline-none focus:border-blue-500 w-44"
-                      />
-                    </div>
-                    <button
-                      onClick={() => exportArticlesCsv(filteredDbArticles)}
-                      disabled={filteredDbArticles.length === 0}
-                      className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold cursor-pointer disabled:opacity-50"
-                    >
-                      <Download className="w-3.5 h-3.5" /> CSV
-                    </button>
-                  </div>
-                )}
-              </div>
-
-              {dbSubTab === "articles" && (
+              ) : (
                 <div className="rounded-3xl border border-blue-100 bg-white/95 shadow-sm overflow-hidden">
                   <div className="overflow-x-auto">
                     <table className="w-full text-xs text-left">
@@ -942,156 +916,35 @@ export default function HomePage() {
                         </tr>
                       </thead>
                       <tbody className="divide-y divide-slate-100">
-                        {filteredDbArticles.length === 0 ? (
-                          <tr><td colSpan={8} className="py-10 text-center text-slate-400">No rows in articles table.</td></tr>
-                        ) : (
-                          filteredDbArticles.map((a) => (
-                            <tr
-                              key={a.id}
-                              onClick={() => setSelectedArticle(a)}
-                              className="hover:bg-blue-50/50 cursor-pointer transition"
-                            >
-                              <td className="py-2.5 px-4 font-mono text-slate-400">#{a.id}</td>
-                              <td className="py-2.5 px-4">{SOURCE_TYPE_LABEL[a.source_type || "NEWS_RSS"]}</td>
-                              <td className="py-2.5 px-4 uppercase font-mono text-blue-700">{a.language}</td>
-                              <td className="py-2.5 px-4 font-mono text-slate-500">{cleanDomain(a.url)}</td>
-                              <td className="py-2.5 px-4 font-medium text-slate-900 max-w-xs truncate">{a.english_title || a.original_title}</td>
-                              <td className="py-2.5 px-4">
-                                <span className={`px-2 py-0.5 rounded-full text-[10px] font-semibold border ${URGENCY_BADGE[a.urgency] || URGENCY_BADGE.LOW}`}>
-                                  {a.urgency}
-                                </span>
-                              </td>
-                              <td className="py-2.5 px-4 text-slate-600">{a.location || "India"}</td>
-                              <td className="py-2.5 px-4 text-slate-500 whitespace-nowrap">{fmtTime(a.created_at)}</td>
-                            </tr>
-                          ))
-                        )}
+                        {visibleStories.map((a) => (
+                          <tr
+                            key={a.id}
+                            onClick={() => setSelectedArticle(a)}
+                            className="hover:bg-blue-50/50 cursor-pointer transition"
+                          >
+                            <td className="py-2.5 px-4 font-mono text-slate-400">#{a.id}</td>
+                            <td className="py-2.5 px-4">{SOURCE_TYPE_LABEL[a.source_type || "NEWS_RSS"]}</td>
+                            <td className="py-2.5 px-4 uppercase font-mono text-blue-700">{a.language}</td>
+                            <td className="py-2.5 px-4 font-mono text-slate-500">{cleanDomain(a.url)}</td>
+                            <td className="py-2.5 px-4 font-medium text-slate-900 max-w-xs truncate">{a.english_title || a.original_title}</td>
+                            <td className="py-2.5 px-4">
+                              <span className={`px-2 py-0.5 rounded-full text-[10px] font-semibold border ${URGENCY_BADGE[a.urgency] || URGENCY_BADGE.LOW}`}>
+                                {a.urgency}
+                              </span>
+                            </td>
+                            <td className="py-2.5 px-4 text-slate-600">{a.location || "India"}</td>
+                            <td className="py-2.5 px-4 text-slate-500 whitespace-nowrap">{fmtTime(a.created_at)}</td>
+                          </tr>
+                        ))}
                       </tbody>
                     </table>
                   </div>
                 </div>
               )}
-
-              {dbSubTab === "runs" && (
-                <div className="rounded-3xl border border-blue-100 bg-white/95 shadow-sm overflow-hidden">
-                  <div className="overflow-x-auto">
-                    <table className="w-full text-xs text-left">
-                      <thead className="bg-blue-50/70 text-slate-600 border-b border-blue-100">
-                        <tr>
-                          <th className="py-3 px-4 font-semibold">ID</th>
-                          <th className="py-3 px-4 font-semibold">Trigger</th>
-                          <th className="py-3 px-4 font-semibold">Checked</th>
-                          <th className="py-3 px-4 font-semibold">New</th>
-                          <th className="py-3 px-4 font-semibold">Updated</th>
-                          <th className="py-3 px-4 font-semibold">Skipped</th>
-                          <th className="py-3 px-4 font-semibold">Duration</th>
-                          <th className="py-3 px-4 font-semibold">Time</th>
-                        </tr>
-                      </thead>
-                      <tbody className="divide-y divide-slate-100">
-                        {runs.length === 0 ? (
-                          <tr><td colSpan={8} className="py-10 text-center text-slate-400">No rows in ingestion_runs table.</td></tr>
-                        ) : (
-                          runs.map((r) => (
-                            <tr key={r.id} className="hover:bg-blue-50/40">
-                              <td className="py-2.5 px-4 font-mono text-slate-400">#{r.id}</td>
-                              <td className="py-2.5 px-4 uppercase font-semibold text-blue-700">{r.trigger_source || "manual"}</td>
-                              <td className="py-2.5 px-4 font-mono">{r.fetched_count}</td>
-                              <td className="py-2.5 px-4 font-mono text-blue-600 font-semibold">+{r.new_count}</td>
-                              <td className="py-2.5 px-4 font-mono text-amber-600">{r.updated_count ?? 0}</td>
-                              <td className="py-2.5 px-4 font-mono text-slate-500">{r.skipped_count ?? 0}</td>
-                              <td className="py-2.5 px-4 font-mono text-slate-600">{r.duration_ms} ms</td>
-                              <td className="py-2.5 px-4 text-slate-500 whitespace-nowrap">{fmtTime(r.created_at)}</td>
-                            </tr>
-                          ))
-                        )}
-                      </tbody>
-                    </table>
-                  </div>
-                </div>
-              )}
-
-              {dbSubTab === "webhooks" && (
-                <div className="rounded-3xl border border-blue-100 bg-white/95 shadow-sm overflow-hidden">
-                  <div className="overflow-x-auto">
-                    <table className="w-full text-xs text-left">
-                      <thead className="bg-blue-50/70 text-slate-600 border-b border-blue-100">
-                        <tr>
-                          <th className="py-3 px-4 font-semibold">Event</th>
-                          <th className="py-3 px-4 font-semibold">Article</th>
-                          <th className="py-3 px-4 font-semibold">Status</th>
-                          <th className="py-3 px-4 font-semibold">HMAC Signature</th>
-                          <th className="py-3 px-4 font-semibold">Time</th>
-                        </tr>
-                      </thead>
-                      <tbody className="divide-y divide-slate-100">
-                        {webhookLogs.length === 0 ? (
-                          <tr><td colSpan={5} className="py-10 text-center text-slate-400">No webhook logs yet.</td></tr>
-                        ) : (
-                          webhookLogs.map((w) => (
-                            <tr key={w.id} className="hover:bg-blue-50/40">
-                              <td className="py-2.5 px-4 font-mono text-slate-700">{w.event_type}</td>
-                              <td className="py-2.5 px-4 text-slate-800 max-w-xs truncate">{w.article_title}</td>
-                              <td className="py-2.5 px-4">
-                                <span className={`px-2 py-0.5 rounded-full text-[10px] font-semibold ${w.delivery_status === "DELIVERED" ? "bg-emerald-50 text-emerald-700" : w.delivery_status === "SIMULATED" ? "bg-blue-50 text-blue-700" : "bg-rose-50 text-rose-700"}`}>
-                                  {w.delivery_status}
-                                </span>
-                              </td>
-                              <td className="py-2.5 px-4 font-mono text-[10px] text-slate-500">{w.signature}</td>
-                              <td className="py-2.5 px-4 text-slate-500 whitespace-nowrap">{fmtTime(w.created_at)}</td>
-                            </tr>
-                          ))
-                        )}
-                      </tbody>
-                    </table>
-                  </div>
-                </div>
-              )}
-            </div>
+            </>
           )}
 
-          {/* 3. ALERTS */}
-          {view === "alerts" && (
-            <div className="space-y-4">
-              <div className="flex justify-end">
-                <button
-                  onClick={handleTestWebhook}
-                  disabled={webhookBusy}
-                  className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold cursor-pointer disabled:opacity-60 shadow-sm"
-                >
-                  <Send className="w-3.5 h-3.5" />
-                  {webhookBusy ? "Sending..." : "Test Alert Webhook"}
-                </button>
-              </div>
-              {alerts.length === 0 ? (
-                <div className="rounded-3xl border border-dashed border-blue-200 bg-white/80 p-12 text-center text-xs text-slate-500">
-                  No HIGH or CRITICAL alerts right now.
-                </div>
-              ) : (
-                alerts.map((a) => (
-                  <div key={a.id} className={`rounded-3xl border bg-white/95 p-5 shadow-sm space-y-2.5 ${a.urgency === "CRITICAL" ? "border-rose-200" : "border-amber-200"}`}>
-                    <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
-                      <div className="flex flex-wrap items-center gap-2">
-                        <span className={`px-2 py-0.5 rounded-full text-[10px] font-bold border ${URGENCY_BADGE[a.urgency]}`}>{a.urgency}</span>
-                        <span className="font-medium text-slate-700">{a.department}</span>
-                        <span className="text-slate-400">• {a.location || "India"}</span>
-                        <span className="px-2 py-0.5 rounded-full text-[10px] bg-slate-100 text-slate-600">{a.alert_status}</span>
-                      </div>
-                      <div className="flex gap-2">
-                        <button onClick={() => handleAlertStatus(a.id, "ACKNOWLEDGED")} className="px-3 py-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-[11px] font-semibold cursor-pointer">Acknowledge</button>
-                        <button onClick={() => handleAlertStatus(a.id, "ESCALATED")} className="px-3 py-1.5 rounded-xl bg-rose-600 hover:bg-rose-700 text-white text-[11px] font-semibold cursor-pointer">Escalate</button>
-                      </div>
-                    </div>
-                    <h3 className="text-sm font-semibold text-slate-900">{a.english_title || a.original_title}</h3>
-                    <p className="text-xs text-slate-600">{a.summary}</p>
-                    {a.alert_reason && <p className="text-xs text-amber-800 bg-amber-50 border border-amber-200 rounded-xl px-3 py-2">{a.alert_reason}</p>}
-                  </div>
-                ))
-              )}
-            </div>
-          )}
-
-          {/* 4. SOURCES */}
+          {/* 2. SOURCES & LOGS */}
           {view === "sources" && (
             <div className="space-y-5">
               <div className="rounded-3xl border border-blue-100 bg-white/95 shadow-sm overflow-hidden">
@@ -1126,14 +979,110 @@ export default function HomePage() {
                 </div>
               </div>
 
-              <div className="grid grid-cols-1 md:grid-cols-2 gap-5">
-                <BarCard title="Saved Domains" data={Object.fromEntries((sourcesData?.domains || []).map((d) => [d.domain, d.count]))} barColor="bg-blue-600" />
-                <BarCard title="Saved Outlets" data={Object.fromEntries((sourcesData?.publishers || []).map((p) => [p.source, p.count]))} barColor="bg-sky-500" />
+              <div className="rounded-3xl border border-blue-100 bg-white/95 shadow-sm overflow-hidden">
+                <div className="px-5 py-3.5 border-b border-blue-100 flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex gap-1.5">
+                    <button
+                      onClick={() => setLogsTab("runs")}
+                      className={`px-3 py-1.5 rounded-lg text-xs font-semibold cursor-pointer ${
+                        logsTab === "runs" ? "bg-blue-600 text-white" : "bg-blue-50 text-slate-600"
+                      }`}
+                    >
+                      Run History ({runs.length})
+                    </button>
+                    <button
+                      onClick={() => setLogsTab("webhooks")}
+                      className={`px-3 py-1.5 rounded-lg text-xs font-semibold cursor-pointer ${
+                        logsTab === "webhooks" ? "bg-blue-600 text-white" : "bg-blue-50 text-slate-600"
+                      }`}
+                    >
+                      Webhook Logs ({webhookLogs.length})
+                    </button>
+                  </div>
+                  <button
+                    onClick={handleTestWebhook}
+                    disabled={webhookBusy}
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold cursor-pointer disabled:opacity-60"
+                  >
+                    <Send className="w-3.5 h-3.5" />
+                    {webhookBusy ? "Sending..." : "Test Webhook"}
+                  </button>
+                </div>
+
+                {logsTab === "runs" ? (
+                  <div className="overflow-x-auto">
+                    <table className="w-full text-xs text-left">
+                      <thead className="bg-blue-50/70 text-slate-600 border-b border-blue-100">
+                        <tr>
+                          <th className="py-2.5 px-4 font-semibold">ID</th>
+                          <th className="py-2.5 px-4 font-semibold">Trigger</th>
+                          <th className="py-2.5 px-4 font-semibold">Checked</th>
+                          <th className="py-2.5 px-4 font-semibold">New</th>
+                          <th className="py-2.5 px-4 font-semibold">Updated</th>
+                          <th className="py-2.5 px-4 font-semibold">Skipped</th>
+                          <th className="py-2.5 px-4 font-semibold">Duration</th>
+                          <th className="py-2.5 px-4 font-semibold">Time</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-slate-100">
+                        {runs.length === 0 ? (
+                          <tr><td colSpan={8} className="py-8 text-center text-slate-400">No runs yet.</td></tr>
+                        ) : (
+                          runs.map((r) => (
+                            <tr key={r.id} className="hover:bg-blue-50/40">
+                              <td className="py-2.5 px-4 font-mono text-slate-400">#{r.id}</td>
+                              <td className="py-2.5 px-4 uppercase font-semibold text-blue-700">{r.trigger_source || "manual"}</td>
+                              <td className="py-2.5 px-4 font-mono">{r.fetched_count}</td>
+                              <td className="py-2.5 px-4 font-mono text-blue-600 font-semibold">+{r.new_count}</td>
+                              <td className="py-2.5 px-4 font-mono text-amber-600">{r.updated_count ?? 0}</td>
+                              <td className="py-2.5 px-4 font-mono text-slate-500">{r.skipped_count ?? 0}</td>
+                              <td className="py-2.5 px-4 font-mono text-slate-600">{r.duration_ms} ms</td>
+                              <td className="py-2.5 px-4 text-slate-500 whitespace-nowrap">{fmtTime(r.created_at)}</td>
+                            </tr>
+                          ))
+                        )}
+                      </tbody>
+                    </table>
+                  </div>
+                ) : (
+                  <div className="overflow-x-auto">
+                    <table className="w-full text-xs text-left">
+                      <thead className="bg-blue-50/70 text-slate-600 border-b border-blue-100">
+                        <tr>
+                          <th className="py-2.5 px-4 font-semibold">Event</th>
+                          <th className="py-2.5 px-4 font-semibold">Article</th>
+                          <th className="py-2.5 px-4 font-semibold">Status</th>
+                          <th className="py-2.5 px-4 font-semibold">Signature</th>
+                          <th className="py-2.5 px-4 font-semibold">Time</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-slate-100">
+                        {webhookLogs.length === 0 ? (
+                          <tr><td colSpan={5} className="py-8 text-center text-slate-400">No webhook logs yet.</td></tr>
+                        ) : (
+                          webhookLogs.map((w) => (
+                            <tr key={w.id} className="hover:bg-blue-50/40">
+                              <td className="py-2.5 px-4 font-mono text-slate-700">{w.event_type}</td>
+                              <td className="py-2.5 px-4 text-slate-800 max-w-xs truncate">{w.article_title}</td>
+                              <td className="py-2.5 px-4">
+                                <span className={`px-2 py-0.5 rounded-full text-[10px] font-semibold ${w.delivery_status === "DELIVERED" ? "bg-emerald-50 text-emerald-700" : w.delivery_status === "SIMULATED" ? "bg-blue-50 text-blue-700" : "bg-rose-50 text-rose-700"}`}>
+                                  {w.delivery_status}
+                                </span>
+                              </td>
+                              <td className="py-2.5 px-4 font-mono text-[10px] text-slate-500">{w.signature}</td>
+                              <td className="py-2.5 px-4 text-slate-500 whitespace-nowrap">{fmtTime(w.created_at)}</td>
+                            </tr>
+                          ))
+                        )}
+                      </tbody>
+                    </table>
+                  </div>
+                )}
               </div>
             </div>
           )}
 
-          {/* 5. ANALYTICS */}
+          {/* 3. ANALYTICS */}
           {view === "analytics" && (
             <div className="space-y-5">
               <div className="grid grid-cols-2 lg:grid-cols-4 gap-4">
@@ -1230,6 +1179,23 @@ export default function HomePage() {
               <div><strong>saved_at:</strong> {fmtTime(selectedArticle.created_at)}</div>
             </div>
 
+            {(selectedArticle.urgency === "HIGH" || selectedArticle.urgency === "CRITICAL") && (
+              <div className="flex gap-2">
+                <button
+                  onClick={() => handleAlertStatus(selectedArticle.id, "ACKNOWLEDGED")}
+                  className="flex-1 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold cursor-pointer"
+                >
+                  Acknowledge
+                </button>
+                <button
+                  onClick={() => handleAlertStatus(selectedArticle.id, "ESCALATED")}
+                  className="flex-1 py-2 rounded-xl bg-rose-600 hover:bg-rose-700 text-white text-xs font-semibold cursor-pointer"
+                >
+                  Escalate
+                </button>
+              </div>
+            )}
+
             <a
               href={selectedArticle.url}
               target="_blank"
@@ -1243,8 +1209,8 @@ export default function HomePage() {
       )}
 
       {/* Mobile Bottom Nav */}
-      <nav className="lg:hidden fixed bottom-0 inset-x-0 z-30 border-t border-blue-100 bg-white/95 backdrop-blur-md px-1.5 py-1.5">
-        <div className="grid grid-cols-5 gap-1">
+      <nav className="lg:hidden fixed bottom-0 inset-x-0 z-30 border-t border-blue-100 bg-white/95 backdrop-blur-md px-2 py-1.5">
+        <div className="grid grid-cols-3 gap-1">
           {navItems.map((item) => {
             const Icon = item.icon;
             const active = view === item.id;
