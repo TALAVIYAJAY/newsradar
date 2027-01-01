@@ -792,6 +792,9 @@ export default function HomePage() {
                         {code ? LANG_LABEL[code] : "All"}
                       </button>
                     ))}
+                  </div>
+
+                  <div className="flex flex-wrap items-center gap-2">
                     <button
                       onClick={() => setUrgentOnly(!urgentOnly)}
                       className={`inline-flex items-center gap-1 px-3 py-1.5 rounded-lg text-xs font-semibold cursor-pointer transition ${
@@ -802,9 +805,6 @@ export default function HomePage() {
                     >
                       <AlertTriangle className="w-3 h-3" /> Urgent Only
                     </button>
-                  </div>
-
-                  <div className="flex items-center gap-1.5">
                     <div className="inline-flex rounded-lg border border-blue-100 bg-blue-50/60 p-0.5">
                       <button
                         onClick={() => setStoriesMode("cards")}
