@@ -128,9 +128,12 @@ def lock_acquire(source: str = Query(default="manual", pattern=r"^(cron|manual)$
 def ingest_language_step(
     language: str = Query(..., pattern=r"^(en|hi|ta|pa)$"),
     per_feed: int = Query(default=2, ge=1, le=10),
+    source: str = Query(default="manual", pattern=r"^(cron|manual)$"),
 ):
     """Single language step powering the real-time live demo progress bar."""
-    return run_single_language_step(language=language, per_feed=per_feed, yt_per_feed=1)
+    return run_single_language_step(
+        language=language, per_feed=per_feed, yt_per_feed=1, trigger_source=source
+    )
 
 
 @app.post("/api/py/ingest/finalize")
@@ -236,6 +239,7 @@ def list_articles(
     urgency: Optional[str] = Query(default=None),
     sentiment: Optional[str] = Query(default=None),
     source_type: Optional[str] = Query(default=None),
+    trigger_source: Optional[str] = Query(default=None),
     location: Optional[str] = Query(default=None),
     q: Optional[str] = Query(default=None),
     limit: int = Query(default=60, ge=1, le=200),
@@ -275,6 +279,11 @@ def list_articles(
         where_sq.append("UPPER(source_type) = UPPER(?)")
         params_pg.append(source_type)
         params_sq.append(source_type)
+    if trigger_source:
+        where_pg.append("LOWER(trigger_source) = LOWER(%s)")
+        where_sq.append("LOWER(trigger_source) = LOWER(?)")
+        params_pg.append(trigger_source)
+        params_sq.append(trigger_source)
     if location:
         where_pg.append("LOWER(location) = LOWER(%s)")
         where_sq.append("LOWER(location) = LOWER(?)")
@@ -373,8 +382,8 @@ def list_webhook_logs():
 @app.get("/api/py/stats")
 def get_stats():
     rows = fetch_all(
-        "SELECT language, sentiment, urgency, department, alert_status, source_type, location, url, source FROM articles;",
-        "SELECT language, sentiment, urgency, department, alert_status, source_type, location, url, source FROM articles;",
+        "SELECT language, sentiment, urgency, department, alert_status, source_type, trigger_source, location, url, source FROM articles;",
+        "SELECT language, sentiment, urgency, department, alert_status, source_type, trigger_source, location, url, source FROM articles;",
     )
     runs = fetch_all(
         """
@@ -397,6 +406,7 @@ def get_stats():
     by_urgency = dict(Counter(r.get("urgency") or "LOW" for r in rows))
     by_department = dict(Counter(r.get("department") or "Governance" for r in rows))
     by_source_type = dict(Counter(r.get("source_type") or "NEWS_RSS" for r in rows))
+    by_trigger = dict(Counter((r.get("trigger_source") or "cron").lower() for r in rows))
     by_location = dict(Counter(r.get("location") or "India" for r in rows))
     by_domain = dict(Counter(extract_domain(r.get("url") or "") for r in rows).most_common(8))
     total_fetched = sum(int(r.get("fetched_count") or 0) for r in runs)
@@ -416,6 +426,7 @@ def get_stats():
         "by_urgency": by_urgency,
         "by_department": by_department,
         "by_source_type": by_source_type,
+        "by_trigger": by_trigger,
         "by_location": by_location,
         "by_domain": by_domain,
         "storage": get_storage_counts(),

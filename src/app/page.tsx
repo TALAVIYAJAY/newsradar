@@ -46,6 +46,7 @@ interface Article {
   alert_reason: string;
   alert_status: string;
   source_type?: string;
+  trigger_source?: string;
   transcript_status?: string;
   transcript_text?: string;
   location?: string;
@@ -125,6 +126,7 @@ interface Stats {
   by_urgency?: Record<string, number>;
   by_department: Record<string, number>;
   by_source_type?: Record<string, number>;
+  by_trigger?: Record<string, number>;
   by_location?: Record<string, number>;
   by_domain?: Record<string, number>;
   storage?: StorageInfo;
@@ -172,6 +174,18 @@ const SOURCE_TYPE_LABEL: Record<string, string> = {
   YOUTUBE: "YouTube",
 };
 
+const TRIGGER_LABEL: Record<string, string> = {
+  cron: "Cron",
+  manual: "Manual",
+  url: "URL",
+};
+
+const TRIGGER_BADGE: Record<string, string> = {
+  cron: "bg-indigo-50 text-indigo-700 border-indigo-200",
+  manual: "bg-sky-50 text-sky-700 border-sky-200",
+  url: "bg-violet-50 text-violet-700 border-violet-200",
+};
+
 const URGENCY_BADGE: Record<string, string> = {
   CRITICAL: "bg-rose-50 text-rose-700 border-rose-200",
   HIGH: "bg-amber-50 text-amber-700 border-amber-200",
@@ -202,13 +216,13 @@ function fmtTime(raw?: string): string {
 }
 
 function exportArticlesCsv(rows: Article[]) {
-  const cols = ["id", "language", "source_type", "source", "domain", "english_title", "urgency", "sentiment", "department", "location", "transcript_status", "url", "created_at"];
+  const cols = ["id", "trigger_source", "language", "source_type", "source", "domain", "english_title", "urgency", "sentiment", "department", "location", "transcript_status", "url", "created_at"];
   const esc = (v: unknown) => `"${String(v ?? "").replace(/"/g, '""')}"`;
   const lines = [
     cols.join(","),
     ...rows.map((r) =>
       [
-        r.id, r.language, r.source_type || "NEWS_RSS", r.source, cleanDomain(r.url),
+        r.id, r.trigger_source || "cron", r.language, r.source_type || "NEWS_RSS", r.source, cleanDomain(r.url),
         r.english_title || r.original_title, r.urgency, r.sentiment, r.department,
         r.location || "India", r.transcript_status || "NONE", r.url, r.created_at,
       ].map(esc).join(",")
@@ -388,6 +402,7 @@ export default function HomePage() {
 
   const [langFilter, setLangFilter] = useState("");
   const [sourceTypeFilter, setSourceTypeFilter] = useState("");
+  const [triggerFilter, setTriggerFilter] = useState("");
   const [urgencyFilter, setUrgencyFilter] = useState("");
   const [locationFilter, setLocationFilter] = useState("");
   const [search, setSearch] = useState("");
@@ -412,6 +427,7 @@ export default function HomePage() {
       const qs = new URLSearchParams();
       if (langFilter) qs.set("language", langFilter);
       if (sourceTypeFilter) qs.set("source_type", sourceTypeFilter);
+      if (triggerFilter) qs.set("trigger_source", triggerFilter);
       if (urgencyFilter) qs.set("urgency", urgencyFilter);
       if (locationFilter) qs.set("location", locationFilter);
       if (search.trim()) qs.set("q", search.trim());
@@ -440,7 +456,7 @@ export default function HomePage() {
     } finally {
       setLoading(false);
     }
-  }, [langFilter, sourceTypeFilter, urgencyFilter, locationFilter, search]);
+  }, [langFilter, sourceTypeFilter, triggerFilter, urgencyFilter, locationFilter, search]);
 
   useEffect(() => {
     loadAll();
@@ -480,7 +496,7 @@ export default function HomePage() {
           percent: 12 + i * 20,
           currentLabel: `Fetching ${lang.label}...`,
         }));
-        const stepRes = await fetch(`/api/py/ingest/step?language=${lang.code}&per_feed=1`, { method: "POST" });
+        const stepRes = await fetch(`/api/py/ingest/step?language=${lang.code}&per_feed=1&source=manual`, { method: "POST" });
         const step = await stepRes.json();
         if (!stepRes.ok) throw new Error(step.detail || `Failed on ${lang.label}`);
         fetched += step.fetched_count || 0;
@@ -818,7 +834,7 @@ export default function HomePage() {
                 </div>
 
                 <div className="grid grid-cols-1 sm:grid-cols-12 gap-2">
-                  <div className="relative sm:col-span-5">
+                  <div className="relative sm:col-span-4">
                     <Search className="w-4 h-4 text-slate-400 absolute left-3 top-2.5" />
                     <input
                       value={search}
@@ -837,6 +853,12 @@ export default function HomePage() {
                     <option value="NEWS_RSS">News RSS</option>
                     <option value="YOUTUBE">YouTube</option>
                   </select>
+                  <select value={triggerFilter} onChange={(e) => setTriggerFilter(e.target.value)} className="sm:col-span-2 px-3 py-2 rounded-xl bg-slate-50 border border-slate-200 text-xs text-slate-700 focus:outline-none focus:border-blue-500">
+                    <option value="">All Triggers</option>
+                    <option value="cron">Cron</option>
+                    <option value="manual">Manual</option>
+                    <option value="url">YouTube URL</option>
+                  </select>
                   <select value={urgencyFilter} onChange={(e) => setUrgencyFilter(e.target.value)} className="sm:col-span-2 px-3 py-2 rounded-xl bg-slate-50 border border-slate-200 text-xs text-slate-700 focus:outline-none focus:border-blue-500">
                     <option value="">All Urgencies</option>
                     <option value="CRITICAL">Critical</option>
@@ -844,7 +866,7 @@ export default function HomePage() {
                     <option value="MEDIUM">Medium</option>
                     <option value="LOW">Low</option>
                   </select>
-                  <select value={locationFilter} onChange={(e) => setLocationFilter(e.target.value)} className="sm:col-span-3 px-3 py-2 rounded-xl bg-slate-50 border border-slate-200 text-xs text-slate-700 focus:outline-none focus:border-blue-500">
+                  <select value={locationFilter} onChange={(e) => setLocationFilter(e.target.value)} className="sm:col-span-2 px-3 py-2 rounded-xl bg-slate-50 border border-slate-200 text-xs text-slate-700 focus:outline-none focus:border-blue-500">
                     <option value="">All Locations</option>
                     {locations.map((loc) => <option key={loc} value={loc}>{loc}</option>)}
                   </select>
@@ -867,6 +889,9 @@ export default function HomePage() {
                     >
                       <div className="space-y-2">
                         <div className="flex flex-wrap items-center gap-1.5 text-[10px] font-semibold">
+                          <span className={`px-2 py-0.5 rounded-full border uppercase ${TRIGGER_BADGE[(a.trigger_source || "cron").toLowerCase()] || TRIGGER_BADGE.cron}`}>
+                            {TRIGGER_LABEL[(a.trigger_source || "cron").toLowerCase()] || "Cron"}
+                          </span>
                           {a.source_type === "YOUTUBE" && (
                             <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-rose-50 text-rose-700 border border-rose-200">
                               <Video className="w-2.5 h-2.5" /> YouTube
@@ -906,6 +931,7 @@ export default function HomePage() {
                       <thead className="bg-blue-50/70 text-slate-600 border-b border-blue-100">
                         <tr>
                           <th className="py-3 px-4 font-semibold">ID</th>
+                          <th className="py-3 px-4 font-semibold">Trigger</th>
                           <th className="py-3 px-4 font-semibold">Type</th>
                           <th className="py-3 px-4 font-semibold">Lang</th>
                           <th className="py-3 px-4 font-semibold">Domain</th>
@@ -923,6 +949,11 @@ export default function HomePage() {
                             className="hover:bg-blue-50/50 cursor-pointer transition"
                           >
                             <td className="py-2.5 px-4 font-mono text-slate-400">#{a.id}</td>
+                            <td className="py-2.5 px-4">
+                              <span className={`px-2 py-0.5 rounded-full text-[10px] font-semibold border uppercase ${TRIGGER_BADGE[(a.trigger_source || "cron").toLowerCase()] || TRIGGER_BADGE.cron}`}>
+                                {TRIGGER_LABEL[(a.trigger_source || "cron").toLowerCase()] || "Cron"}
+                              </span>
+                            </td>
                             <td className="py-2.5 px-4">{SOURCE_TYPE_LABEL[a.source_type || "NEWS_RSS"]}</td>
                             <td className="py-2.5 px-4 uppercase font-mono text-blue-700">{a.language}</td>
                             <td className="py-2.5 px-4 font-mono text-slate-500">{cleanDomain(a.url)}</td>
@@ -1031,7 +1062,11 @@ export default function HomePage() {
                           runs.map((r) => (
                             <tr key={r.id} className="hover:bg-blue-50/40">
                               <td className="py-2.5 px-4 font-mono text-slate-400">#{r.id}</td>
-                              <td className="py-2.5 px-4 uppercase font-semibold text-blue-700">{r.trigger_source || "manual"}</td>
+                              <td className="py-2.5 px-4">
+                                <span className={`px-2 py-0.5 rounded-full text-[10px] font-semibold border uppercase ${TRIGGER_BADGE[(r.trigger_source || "manual").toLowerCase()] || TRIGGER_BADGE.manual}`}>
+                                  {r.trigger_source || "manual"}
+                                </span>
+                              </td>
                               <td className="py-2.5 px-4 font-mono">{r.fetched_count}</td>
                               <td className="py-2.5 px-4 font-mono text-blue-600 font-semibold">+{r.new_count}</td>
                               <td className="py-2.5 px-4 font-mono text-amber-600">{r.updated_count ?? 0}</td>
@@ -1110,10 +1145,11 @@ export default function HomePage() {
 
               <RunEfficiencyChart runs={stats?.recent_runs || []} />
 
-              <div className="grid grid-cols-1 md:grid-cols-3 gap-5">
+              <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-5">
                 <BarCard title="Top Domains" data={stats?.by_domain || {}} barColor="bg-blue-600" />
+                <BarCard title="By Trigger" data={stats?.by_trigger || {}} barColor="bg-indigo-600" labelMap={TRIGGER_LABEL} />
                 <BarCard title="Source Type" data={stats?.by_source_type || {}} barColor="bg-sky-500" labelMap={SOURCE_TYPE_LABEL} />
-                <BarCard title="Language" data={stats?.by_language || {}} barColor="bg-indigo-500" labelMap={LANG_LABEL} />
+                <BarCard title="Language" data={stats?.by_language || {}} barColor="bg-cyan-500" labelMap={LANG_LABEL} />
               </div>
 
               <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-5">
@@ -1171,6 +1207,7 @@ export default function HomePage() {
             )}
 
             <div className="rounded-2xl bg-slate-50 border border-slate-200 p-3.5 text-[11px] space-y-1.5 font-mono text-slate-600">
+              <div><strong>trigger:</strong> {(selectedArticle.trigger_source || "cron").toUpperCase()}</div>
               <div><strong>source:</strong> {selectedArticle.source}</div>
               <div><strong>domain:</strong> {cleanDomain(selectedArticle.url)}</div>
               <div><strong>department:</strong> {selectedArticle.department}</div>

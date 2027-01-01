@@ -482,7 +482,9 @@ Return ONLY a valid JSON array (no markdown fences):
     return [{**item, **_heuristic_enrich(item)} for item in items]
 
 
-def _smart_upsert_items(items: List[Dict[str, str]], language: str) -> Dict[str, Any]:
+def _smart_upsert_items(
+    items: List[Dict[str, str]], language: str, trigger_source: str = "cron"
+) -> Dict[str, Any]:
     """
     Deduplicates and smart-upserts items:
     - Same URL + same content_hash -> skip (saves Gemini quota)
@@ -540,9 +542,9 @@ def _smart_upsert_items(items: List[Dict[str, str]], language: str) -> Dict[str,
             INSERT INTO articles (
                 url_hash, content_hash, source, language, original_title, english_title,
                 summary, url, sentiment, urgency, department, alert_reason, alert_status,
-                source_type, transcript_status, transcript_text, location, entities, published_at
+                source_type, trigger_source, transcript_status, transcript_text, location, entities, published_at
             )
-            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, 'OPEN', %s, %s, %s, %s, %s, %s)
+            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, 'OPEN', %s, %s, %s, %s, %s, %s, %s)
             ON CONFLICT (url_hash) DO UPDATE SET
                 content_hash = EXCLUDED.content_hash,
                 original_title = EXCLUDED.original_title,
@@ -553,6 +555,7 @@ def _smart_upsert_items(items: List[Dict[str, str]], language: str) -> Dict[str,
                 department = EXCLUDED.department,
                 alert_reason = EXCLUDED.alert_reason,
                 source_type = EXCLUDED.source_type,
+                trigger_source = EXCLUDED.trigger_source,
                 transcript_status = EXCLUDED.transcript_status,
                 transcript_text = EXCLUDED.transcript_text,
                 location = EXCLUDED.location,
@@ -563,15 +566,16 @@ def _smart_upsert_items(items: List[Dict[str, str]], language: str) -> Dict[str,
             INSERT OR REPLACE INTO articles (
                 url_hash, content_hash, source, language, original_title, english_title,
                 summary, url, sentiment, urgency, department, alert_reason, alert_status,
-                source_type, transcript_status, transcript_text, location, entities, published_at, updated_at
+                source_type, trigger_source, transcript_status, transcript_text, location, entities, published_at, updated_at
             )
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'OPEN', ?, ?, ?, ?, ?, ?, datetime('now'));
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'OPEN', ?, ?, ?, ?, ?, ?, ?, datetime('now'));
             """,
             (
                 art["url_hash"], art["content_hash"], art["source"], art["language"],
                 art["original_title"], art["english_title"], art["summary"], art["url"],
                 art["sentiment"], art["urgency"], art["department"], art["alert_reason"],
-                art.get("source_type", "NEWS_RSS"), art.get("transcript_status", "NONE"),
+                art.get("source_type", "NEWS_RSS"), trigger_source,
+                art.get("transcript_status", "NONE"),
                 art.get("transcript_text", ""), art.get("location", "India"),
                 art.get("entities", ""), art["published_at"],
             ),
@@ -598,6 +602,7 @@ def _smart_upsert_items(items: List[Dict[str, str]], language: str) -> Dict[str,
                 department = %s,
                 alert_reason = %s,
                 source_type = %s,
+                trigger_source = %s,
                 transcript_status = %s,
                 transcript_text = %s,
                 location = %s,
@@ -617,6 +622,7 @@ def _smart_upsert_items(items: List[Dict[str, str]], language: str) -> Dict[str,
                 department = ?,
                 alert_reason = ?,
                 source_type = ?,
+                trigger_source = ?,
                 transcript_status = ?,
                 transcript_text = ?,
                 location = ?,
@@ -628,7 +634,8 @@ def _smart_upsert_items(items: List[Dict[str, str]], language: str) -> Dict[str,
             (
                 art["content_hash"], art["original_title"], art["english_title"], art["summary"],
                 art["sentiment"], art["urgency"], art["department"], art["alert_reason"],
-                art.get("source_type", "NEWS_RSS"), art.get("transcript_status", "NONE"),
+                art.get("source_type", "NEWS_RSS"), trigger_source,
+                art.get("transcript_status", "NONE"),
                 art.get("transcript_text", ""), art.get("location", "India"),
                 art.get("entities", ""), art["published_at"], art["url_hash"],
             ),
@@ -686,7 +693,11 @@ def _smart_upsert_items(items: List[Dict[str, str]], language: str) -> Dict[str,
 
 
 def run_single_language_step(
-    language: str, per_feed: int = 2, include_youtube: bool = True, yt_per_feed: int = 1
+    language: str,
+    per_feed: int = 2,
+    include_youtube: bool = True,
+    yt_per_feed: int = 1,
+    trigger_source: str = "manual",
 ) -> Dict[str, Any]:
     """Fetches & smart-upserts News RSS + YouTube RSS for ONE language (minimal load default)."""
     from db import init_db
@@ -696,7 +707,7 @@ def run_single_language_step(
     news_items = fetch_rss_for_language(language, per_feed=per_feed)
     yt_items = fetch_youtube_for_language(language, per_feed=yt_per_feed) if include_youtube else []
     combined = news_items + yt_items
-    res = _smart_upsert_items(combined, language)
+    res = _smart_upsert_items(combined, language, trigger_source=trigger_source)
     res["news_fetched"] = len(news_items)
     res["youtube_fetched"] = len(yt_items)
     res["transcripts_found"] = sum(
@@ -819,9 +830,9 @@ def analyze_single_youtube_url(url: str, language: str = "en") -> Dict[str, Any]
             INSERT INTO articles (
                 url_hash, content_hash, source, language, original_title, english_title,
                 summary, url, sentiment, urgency, department, alert_reason, alert_status,
-                source_type, transcript_status, transcript_text, location, entities, published_at
+                source_type, trigger_source, transcript_status, transcript_text, location, entities, published_at
             )
-            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, 'OPEN', 'YOUTUBE', %s, %s, %s, %s, '')
+            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, 'OPEN', 'YOUTUBE', 'url', %s, %s, %s, %s, '')
             ON CONFLICT (url_hash) DO UPDATE SET
                 content_hash = EXCLUDED.content_hash,
                 source = EXCLUDED.source,
@@ -833,6 +844,7 @@ def analyze_single_youtube_url(url: str, language: str = "en") -> Dict[str, Any]
                 department = EXCLUDED.department,
                 alert_reason = EXCLUDED.alert_reason,
                 source_type = 'YOUTUBE',
+                trigger_source = 'url',
                 transcript_status = EXCLUDED.transcript_status,
                 transcript_text = EXCLUDED.transcript_text,
                 location = EXCLUDED.location,
@@ -843,9 +855,9 @@ def analyze_single_youtube_url(url: str, language: str = "en") -> Dict[str, Any]
             INSERT OR REPLACE INTO articles (
                 url_hash, content_hash, source, language, original_title, english_title,
                 summary, url, sentiment, urgency, department, alert_reason, alert_status,
-                source_type, transcript_status, transcript_text, location, entities, published_at, updated_at
+                source_type, trigger_source, transcript_status, transcript_text, location, entities, published_at, updated_at
             )
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'OPEN', 'YOUTUBE', ?, ?, ?, ?, '', datetime('now'));
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'OPEN', 'YOUTUBE', 'url', ?, ?, ?, ?, '', datetime('now'));
             """,
             (
                 uh, ch, author, lang, title, direct["english_title"], direct["summary"],
@@ -891,7 +903,7 @@ def analyze_single_youtube_url(url: str, language: str = "en") -> Dict[str, Any]
         "transcript_status": transcript_status,
         "transcript_text": transcript_text,
     }
-    res = _smart_upsert_items([item], item["language"])
+    res = _smart_upsert_items([item], item["language"], trigger_source="url")
     if res.get("enriched_items"):
         enriched = res["enriched_items"][0]
     else:
@@ -946,7 +958,9 @@ def run_ingestion_cycle(per_feed: int = 2, trigger_source: str = "manual") -> Di
     details: List[Dict[str, Any]] = []
     try:
         for feed in RSS_FEEDS:
-            step = run_single_language_step(feed["language"], per_feed=per_feed, yt_per_feed=1)
+            step = run_single_language_step(
+                feed["language"], per_feed=per_feed, yt_per_feed=1, trigger_source=trigger_source
+            )
             for k in totals:
                 totals[k] += int(step.get(k, 0))
             details.extend(step.get("details", []))
