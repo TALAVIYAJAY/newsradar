@@ -676,7 +676,7 @@ export default function HomePage() {
             </div>
             <div className="flex justify-between">
               <span className="text-slate-500">Stored</span>
-              <span className="font-mono text-slate-700">{storage?.articles ?? 0}/{storage?.articles_cap ?? 200}</span>
+              <span className="font-mono text-slate-700">{storage?.articles ?? stats?.total_articles ?? 0}</span>
             </div>
           </div>
           <a
@@ -1123,7 +1123,7 @@ export default function HomePage() {
               <div className="grid grid-cols-2 lg:grid-cols-4 gap-4">
                 <div className="rounded-3xl border border-blue-100 bg-white/90 p-5 shadow-sm">
                   <Newspaper className="w-5 h-5 text-blue-600 mb-2.5" />
-                  <p className="text-2xl font-bold font-mono text-slate-900">{stats?.total_articles ?? 0}<span className="text-xs font-normal text-slate-400"> / {storage?.articles_cap ?? 200}</span></p>
+                  <p className="text-2xl font-bold font-mono text-slate-900">{stats?.total_articles ?? 0}</p>
                   <p className="text-xs text-slate-500 mt-1">Stored Articles</p>
                 </div>
                 <div className="rounded-3xl border border-blue-100 bg-white/90 p-5 shadow-sm">

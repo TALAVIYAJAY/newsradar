@@ -1060,13 +1060,12 @@ def analyze_single_youtube_url(url: str, language: str = "en") -> Dict[str, Any]
 
 
 def run_ingestion_cycle(per_feed: int = 2, trigger_source: str = "manual") -> Dict[str, Any]:
-    """Full atomic cycle across EN/HI/TA/PA with DB lock, minimal load, and auto-retention pruning."""
+    """Full atomic cycle across EN/HI/TA/PA with DB lock and no auto-deletion."""
     from db import (
         acquire_ingestion_lock,
         execute_write,
         get_db_mode,
         init_db,
-        prune_old_records,
         release_ingestion_lock,
     )
 
@@ -1115,13 +1114,11 @@ def run_ingestion_cycle(per_feed: int = 2, trigger_source: str = "manual") -> Di
                 duration_ms, details_json,
             ),
         )
-        pruned = prune_old_records()
         return {
             "status": "COMPLETED",
             "trigger_source": trigger_source,
             "db_mode": get_db_mode(),
             **totals,
-            "pruned": pruned,
             "duration_ms": duration_ms,
             "gemini_used": bool(os.getenv("GEMINI_API_KEY")),
         }
@@ -1139,7 +1136,7 @@ def record_manual_run_summary(
     trigger_source: str = "manual",
     details: Optional[List[Dict[str, Any]]] = None,
 ) -> Optional[Dict[str, Any]]:
-    from db import execute_write, prune_old_records
+    from db import execute_write
 
     details_json = json.dumps((details or [])[:24], ensure_ascii=False)
     row = execute_write(
@@ -1159,5 +1156,4 @@ def record_manual_run_summary(
             skipped_count, alert_count, duration_ms, details_json,
         ),
     )
-    prune_old_records()
     return row
