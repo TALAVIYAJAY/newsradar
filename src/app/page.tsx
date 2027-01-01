@@ -2,16 +2,11 @@
 
 import React, { useCallback, useEffect, useState } from "react";
 import {
-  Activity,
   AlertTriangle,
   BarChart3,
-  Check,
   CheckCircle2,
-  ChevronDown,
-  ChevronUp,
-  Clock,
-  Copy,
   Database,
+  Download,
   ExternalLink,
   Globe,
   Layers,
@@ -29,10 +24,13 @@ import {
   X,
 } from "lucide-react";
 
-type View = "feed" | "alerts" | "sources" | "analytics" | "runs";
+type View = "feed" | "database" | "alerts" | "sources" | "analytics";
+type DbSubTab = "articles" | "runs" | "webhooks";
 
 interface Article {
   id: number;
+  url_hash?: string;
+  content_hash?: string;
   source: string;
   language: string;
   original_title: string;
@@ -51,6 +49,7 @@ interface Article {
   entities?: string;
   published_at: string;
   created_at: string;
+  updated_at?: string;
 }
 
 interface RunDetail {
@@ -58,9 +57,7 @@ interface RunDetail {
   source: string;
   domain?: string;
   language?: string;
-  urgency?: string;
   action: string;
-  source_type?: string;
 }
 
 interface IngestionRun {
@@ -72,7 +69,6 @@ interface IngestionRun {
   updated_count?: number;
   skipped_count?: number;
   alert_count: number;
-  languages: string;
   duration_ms: number;
   details?: RunDetail[];
   created_at: string;
@@ -81,7 +77,6 @@ interface IngestionRun {
 interface StorageInfo {
   articles: number;
   articles_cap: number;
-  max_age_days: number;
   runs: number;
   runs_cap: number;
   webhooks: number;
@@ -104,8 +99,6 @@ interface SourcesPayload {
   feeds: FeedSource[];
   domains: Array<{ domain: string; count: number }>;
   publishers: Array<{ source: string; count: number }>;
-  total_saved: number;
-  storage?: StorageInfo;
 }
 
 interface WebhookLog {
@@ -117,7 +110,6 @@ interface WebhookLog {
   signature: string;
   delivery_status: string;
   http_status: number;
-  response_note: string;
   created_at: string;
 }
 
@@ -135,7 +127,6 @@ interface Stats {
   storage?: StorageInfo;
   recent_runs?: IngestionRun[];
   last_run: IngestionRun | null;
-  lock?: { active: boolean; locked_by: string };
   db_mode: string;
 }
 
@@ -156,11 +147,10 @@ interface LiveProgress {
   updated: number;
   skipped: number;
   alerts: number;
-  previews: RunDetail[];
   error: string | null;
 }
 
-const LANG_ORDER: Array<{ code: string; label: string }> = [
+const LANG_ORDER = [
   { code: "en", label: "English" },
   { code: "hi", label: "Hindi" },
   { code: "ta", label: "Tamil" },
@@ -179,17 +169,17 @@ const SOURCE_TYPE_LABEL: Record<string, string> = {
   YOUTUBE: "YouTube",
 };
 
-const SENTIMENT_STYLE: Record<string, string> = {
-  POSITIVE: "bg-emerald-500/15 text-emerald-300 border-emerald-500/25",
-  NEUTRAL: "bg-slate-700/50 text-slate-300 border-slate-600/30",
-  NEGATIVE: "bg-rose-500/15 text-rose-300 border-rose-500/25",
+const URGENCY_BADGE: Record<string, string> = {
+  CRITICAL: "bg-rose-50 text-rose-700 border-rose-200",
+  HIGH: "bg-amber-50 text-amber-700 border-amber-200",
+  MEDIUM: "bg-sky-50 text-sky-700 border-sky-200",
+  LOW: "bg-slate-100 text-slate-600 border-slate-200",
 };
 
-const URGENCY_STYLE: Record<string, string> = {
-  CRITICAL: "bg-rose-500/25 text-rose-200 border-rose-500/40",
-  HIGH: "bg-amber-500/20 text-amber-200 border-amber-500/35",
-  MEDIUM: "bg-sky-500/15 text-sky-300 border-sky-500/25",
-  LOW: "bg-white/[0.05] text-slate-400 border-white/[0.08]",
+const SENTIMENT_BADGE: Record<string, string> = {
+  POSITIVE: "bg-emerald-50 text-emerald-700 border-emerald-200",
+  NEUTRAL: "bg-slate-100 text-slate-600 border-slate-200",
+  NEGATIVE: "bg-rose-50 text-rose-700 border-rose-200",
 };
 
 function cleanDomain(url: string): string {
@@ -201,15 +191,56 @@ function cleanDomain(url: string): string {
   }
 }
 
-function BarBreakdown({
+function fmtTime(raw?: string): string {
+  if (!raw) return "—";
+  const d = new Date(raw);
+  if (Number.isNaN(d.getTime())) return raw.slice(0, 16);
+  return d.toLocaleString("en-IN", { day: "2-digit", month: "short", hour: "2-digit", minute: "2-digit" });
+}
+
+function exportArticlesCsv(rows: Article[]) {
+  const cols = ["id", "language", "source_type", "source", "domain", "english_title", "urgency", "sentiment", "department", "location", "transcript_status", "url", "created_at"];
+  const esc = (v: unknown) => `"${String(v ?? "").replace(/"/g, '""')}"`;
+  const lines = [
+    cols.join(","),
+    ...rows.map((r) =>
+      [
+        r.id, r.language, r.source_type || "NEWS_RSS", r.source, cleanDomain(r.url),
+        r.english_title || r.original_title, r.urgency, r.sentiment, r.department,
+        r.location || "India", r.transcript_status || "NONE", r.url, r.created_at,
+      ].map(esc).join(",")
+    ),
+  ];
+  const blob = new Blob([lines.join("\n")], { type: "text/csv;charset=utf-8;" });
+  const a = document.createElement("a");
+  a.href = URL.createObjectURL(blob);
+  a.download = "newsradar-database-export.csv";
+  a.click();
+  URL.revokeObjectURL(a.href);
+}
+
+function FloatingShapes() {
+  return (
+    <div className="fixed inset-0 overflow-hidden pointer-events-none z-0" aria-hidden="true">
+      <div className="nr-float-a absolute -top-24 -right-24 w-96 h-96 rounded-full bg-gradient-to-br from-blue-300/30 via-sky-200/25 to-transparent blur-3xl" />
+      <div className="nr-float-b absolute top-1/3 -left-28 w-80 h-80 rounded-[40%] bg-gradient-to-tr from-blue-400/20 via-indigo-200/20 to-transparent blur-2xl" />
+      <div className="nr-float-c absolute bottom-10 right-1/4 w-72 h-72 rounded-full bg-gradient-to-tl from-sky-300/25 via-blue-100/20 to-transparent blur-3xl" />
+      <div className="nr-float-b hidden md:block absolute top-24 right-[14%] w-10 h-10 rounded-xl border-2 border-blue-200/70 bg-white/40 rotate-12" />
+      <div className="nr-float-a hidden md:block absolute bottom-28 left-[18%] w-7 h-7 rounded-full border-2 border-sky-300/70 bg-white/50" />
+      <div className="nr-float-c hidden md:block absolute top-[58%] right-[8%] w-5 h-5 rounded-md bg-blue-300/35 rotate-45" />
+    </div>
+  );
+}
+
+function BarCard({
   title,
   data,
-  colorClass,
+  barColor,
   labelMap,
 }: {
   title: string;
   data: Record<string, number>;
-  colorClass: string;
+  barColor: string;
   labelMap?: Record<string, string>;
 }) {
   const entries = Object.entries(data).sort((a, b) => b[1] - a[1]);
@@ -217,25 +248,22 @@ function BarBreakdown({
   const maxVal = Math.max(1, ...entries.map(([, v]) => v));
 
   return (
-    <div className="rounded-3xl border border-white/[0.08] bg-[#0d1424] p-5 space-y-4">
-      <h3 className="text-sm font-semibold text-white">{title}</h3>
+    <div className="rounded-3xl border border-blue-100 bg-white/85 backdrop-blur-sm p-5 shadow-sm space-y-3.5">
+      <h3 className="text-sm font-semibold text-slate-900">{title}</h3>
       {entries.length === 0 ? (
-        <p className="text-xs text-slate-500">No data yet. Run Fetch Live Now.</p>
+        <p className="text-xs text-slate-400">No data yet.</p>
       ) : (
-        <div className="space-y-3">
+        <div className="space-y-2.5">
           {entries.map(([key, count]) => (
             <div key={key} className="space-y-1">
-              <div className="flex items-center justify-between gap-2 text-xs">
-                <span className="text-slate-300 truncate">{labelMap?.[key] || key}</span>
-                <span className="font-mono text-slate-400 shrink-0">
-                  {count} <span className="text-slate-600">({Math.round((count / total) * 100)}%)</span>
+              <div className="flex justify-between gap-2 text-xs">
+                <span className="text-slate-700 truncate">{labelMap?.[key] || key}</span>
+                <span className="font-mono text-slate-500 shrink-0">
+                  {count} ({Math.round((count / total) * 100)}%)
                 </span>
               </div>
-              <div className="h-2 rounded-full bg-white/[0.05] overflow-hidden">
-                <div
-                  className={`h-full rounded-full transition-all duration-500 ${colorClass}`}
-                  style={{ width: `${(count / maxVal) * 100}%` }}
-                />
+              <div className="h-2 rounded-full bg-blue-50 overflow-hidden">
+                <div className={`h-full rounded-full ${barColor} transition-all duration-500`} style={{ width: `${(count / maxVal) * 100}%` }} />
               </div>
             </div>
           ))}
@@ -258,86 +286,65 @@ function SentimentDonut({ data }: { data: Record<string, number> }) {
   const negLen = seg(neg);
 
   return (
-    <div className="rounded-3xl border border-white/[0.08] bg-[#0d1424] p-5 flex flex-col gap-4">
-      <h3 className="text-sm font-semibold text-white">Sentiment Distribution</h3>
-      <div className="flex items-center justify-center gap-6">
-        <div className="relative w-28 h-28 shrink-0">
+    <div className="rounded-3xl border border-blue-100 bg-white/85 backdrop-blur-sm p-5 shadow-sm flex flex-col gap-4">
+      <h3 className="text-sm font-semibold text-slate-900">Sentiment</h3>
+      <div className="flex items-center justify-center gap-5">
+        <div className="relative w-24 h-24 shrink-0">
           <svg viewBox="0 0 110 110" className="w-full h-full -rotate-90">
-            <circle cx="55" cy="55" r={r} fill="none" stroke="rgba(255,255,255,0.06)" strokeWidth="14" />
+            <circle cx="55" cy="55" r={r} fill="none" stroke="#eff6ff" strokeWidth="14" />
             {total > 0 && (
               <>
-                <circle
-                  cx="55" cy="55" r={r} fill="none" stroke="#10b981" strokeWidth="14"
-                  strokeDasharray={`${posLen} ${circ - posLen}`} strokeDashoffset={0}
-                />
-                <circle
-                  cx="55" cy="55" r={r} fill="none" stroke="#64748b" strokeWidth="14"
-                  strokeDasharray={`${neuLen} ${circ - neuLen}`} strokeDashoffset={-posLen}
-                />
-                <circle
-                  cx="55" cy="55" r={r} fill="none" stroke="#f43f5e" strokeWidth="14"
-                  strokeDasharray={`${negLen} ${circ - negLen}`} strokeDashoffset={-(posLen + neuLen)}
-                />
+                <circle cx="55" cy="55" r={r} fill="none" stroke="#10b981" strokeWidth="14" strokeDasharray={`${posLen} ${circ - posLen}`} strokeDashoffset={0} />
+                <circle cx="55" cy="55" r={r} fill="none" stroke="#94a3b8" strokeWidth="14" strokeDasharray={`${neuLen} ${circ - neuLen}`} strokeDashoffset={-posLen} />
+                <circle cx="55" cy="55" r={r} fill="none" stroke="#f43f5e" strokeWidth="14" strokeDasharray={`${negLen} ${circ - negLen}`} strokeDashoffset={-(posLen + neuLen)} />
               </>
             )}
           </svg>
           <div className="absolute inset-0 flex flex-col items-center justify-center">
-            <span className="text-lg font-bold font-mono text-white">{total}</span>
-            <span className="text-[9px] uppercase text-slate-400">Stories</span>
+            <span className="text-base font-bold font-mono text-slate-900">{total}</span>
+            <span className="text-[9px] uppercase text-slate-400">Total</span>
           </div>
         </div>
-        <div className="space-y-2 text-xs">
-          <div className="flex items-center gap-2">
-            <span className="w-2.5 h-2.5 rounded-full bg-emerald-500" />
-            <span className="text-slate-300">Positive: <strong>{pos}</strong></span>
-          </div>
-          <div className="flex items-center gap-2">
-            <span className="w-2.5 h-2.5 rounded-full bg-slate-500" />
-            <span className="text-slate-300">Neutral: <strong>{neu}</strong></span>
-          </div>
-          <div className="flex items-center gap-2">
-            <span className="w-2.5 h-2.5 rounded-full bg-rose-500" />
-            <span className="text-slate-300">Negative: <strong>{neg}</strong></span>
-          </div>
+        <div className="space-y-1.5 text-xs text-slate-700">
+          <div className="flex items-center gap-2"><span className="w-2.5 h-2.5 rounded-full bg-emerald-500" />Positive: <strong>{pos}</strong></div>
+          <div className="flex items-center gap-2"><span className="w-2.5 h-2.5 rounded-full bg-slate-400" />Neutral: <strong>{neu}</strong></div>
+          <div className="flex items-center gap-2"><span className="w-2.5 h-2.5 rounded-full bg-rose-500" />Negative: <strong>{neg}</strong></div>
         </div>
       </div>
     </div>
   );
 }
 
-function RunHistoryChart({ runs }: { runs: IngestionRun[] }) {
+function RunEfficiencyChart({ runs }: { runs: IngestionRun[] }) {
   const maxTotal = Math.max(
     1,
     ...runs.map((r) => (r.new_count || 0) + (r.updated_count || 0) + (r.skipped_count || 0))
   );
 
   return (
-    <div className="rounded-3xl border border-white/[0.08] bg-[#0d1424] p-5 space-y-4">
+    <div className="rounded-3xl border border-blue-100 bg-white/85 backdrop-blur-sm p-5 shadow-sm space-y-4">
       <div className="flex flex-wrap items-center justify-between gap-2">
-        <div>
-          <h3 className="text-sm font-semibold text-white">Ingestion Efficiency Over Time</h3>
-          <p className="text-[11px] text-slate-500">New vs Updated vs Skipped duplicates per run</p>
-        </div>
-        <div className="flex items-center gap-3 text-[10px] text-slate-400">
-          <span className="inline-flex items-center gap-1"><span className="w-2 h-2 rounded-sm bg-sky-500" />New</span>
-          <span className="inline-flex items-center gap-1"><span className="w-2 h-2 rounded-sm bg-amber-400" />Updated</span>
-          <span className="inline-flex items-center gap-1"><span className="w-2 h-2 rounded-sm bg-slate-600" />Skipped</span>
+        <h3 className="text-sm font-semibold text-slate-900">Run Efficiency (New vs Updated vs Skipped)</h3>
+        <div className="flex items-center gap-3 text-[11px] text-slate-500">
+          <span className="inline-flex items-center gap-1"><span className="w-2.5 h-2.5 rounded-sm bg-blue-600" />New</span>
+          <span className="inline-flex items-center gap-1"><span className="w-2.5 h-2.5 rounded-sm bg-amber-400" />Updated</span>
+          <span className="inline-flex items-center gap-1"><span className="w-2.5 h-2.5 rounded-sm bg-slate-300" />Skipped</span>
         </div>
       </div>
       {runs.length === 0 ? (
-        <p className="text-xs text-slate-500 py-8 text-center">No run history yet. Click Fetch Live Now to start.</p>
+        <p className="text-xs text-slate-400 py-8 text-center">No runs yet.</p>
       ) : (
-        <div className="h-40 flex items-end gap-2.5 px-2 pt-2">
+        <div className="h-36 flex items-end gap-2.5 px-2 pt-2">
           {runs.map((r) => {
             const newH = ((r.new_count || 0) / maxTotal) * 100;
             const updH = ((r.updated_count || 0) / maxTotal) * 100;
             const skipH = ((r.skipped_count || 0) / maxTotal) * 100;
             return (
               <div key={r.id} className="flex-1 flex flex-col items-center gap-1.5 h-full justify-end">
-                <div className="w-full max-w-[36px] flex flex-col-reverse rounded-lg overflow-hidden bg-white/[0.04] h-full justify-start">
-                  <div style={{ height: `${newH}%` }} className="bg-sky-500 transition-all" title={`New: ${r.new_count}`} />
-                  <div style={{ height: `${updH}%` }} className="bg-amber-400 transition-all" title={`Updated: ${r.updated_count || 0}`} />
-                  <div style={{ height: `${skipH}%` }} className="bg-slate-600 transition-all" title={`Skipped: ${r.skipped_count || 0}`} />
+                <div className="w-full max-w-[38px] flex flex-col-reverse rounded-lg overflow-hidden bg-blue-50 h-full justify-start">
+                  <div style={{ height: `${newH}%` }} className="bg-blue-600 transition-all" />
+                  <div style={{ height: `${updH}%` }} className="bg-amber-400 transition-all" />
+                  <div style={{ height: `${skipH}%` }} className="bg-slate-300 transition-all" />
                 </div>
                 <span className="text-[10px] font-mono text-slate-500">#{r.id}</span>
               </div>
@@ -345,44 +352,6 @@ function RunHistoryChart({ runs }: { runs: IngestionRun[] }) {
           })}
         </div>
       )}
-    </div>
-  );
-}
-
-function StorageMeter({ storage }: { storage?: StorageInfo }) {
-  const rows = [
-    { label: "Articles (14d rolling)", used: storage?.articles ?? 0, cap: storage?.articles_cap ?? 200, bar: "bg-sky-500" },
-    { label: "Run History Logs", used: storage?.runs ?? 0, cap: storage?.runs_cap ?? 30, bar: "bg-indigo-500" },
-    { label: "Webhook Logs", used: storage?.webhooks ?? 0, cap: storage?.webhooks_cap ?? 30, bar: "bg-emerald-500" },
-  ];
-
-  return (
-    <div className="rounded-3xl border border-white/[0.08] bg-[#0d1424] p-5 space-y-4">
-      <div className="flex items-center justify-between gap-2">
-        <h3 className="text-sm font-semibold text-white flex items-center gap-2">
-          <Database className="w-4 h-4 text-sky-400" />
-          Auto-Retention Storage Cap
-        </h3>
-        <span className="text-[10px] px-2 py-0.5 rounded-full bg-emerald-500/15 text-emerald-300 border border-emerald-500/25">
-          Neon Free Safe (&lt;0.5 MB)
-        </span>
-      </div>
-      <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
-        {rows.map((r) => {
-          const pct = Math.min(100, Math.round((r.used / Math.max(1, r.cap)) * 100));
-          return (
-            <div key={r.label} className="rounded-2xl bg-black/25 border border-white/[0.06] p-3.5 space-y-2">
-              <div className="flex justify-between text-xs">
-                <span className="text-slate-400">{r.label}</span>
-                <span className="font-mono text-white">{r.used} / {r.cap}</span>
-              </div>
-              <div className="h-2 rounded-full bg-white/[0.06] overflow-hidden">
-                <div className={`h-full rounded-full ${r.bar} transition-all`} style={{ width: `${pct}%` }} />
-              </div>
-            </div>
-          );
-        })}
-      </div>
     </div>
   );
 }
@@ -398,38 +367,34 @@ const INITIAL_PROGRESS: LiveProgress = {
   updated: 0,
   skipped: 0,
   alerts: 0,
-  previews: [],
   error: null,
 };
 
-const CRON_ENDPOINT = "https://newsradar-beta.vercel.app/api/py/ingest/run?per_feed=2&source=cron";
-
 export default function HomePage() {
   const [view, setView] = useState<View>("feed");
+  const [dbSubTab, setDbSubTab] = useState<DbSubTab>("articles");
   const [health, setHealth] = useState<Health>({ status: "checking" });
   const [stats, setStats] = useState<Stats | null>(null);
   const [sourcesData, setSourcesData] = useState<SourcesPayload | null>(null);
   const [articles, setArticles] = useState<Article[]>([]);
+  const [allArticles, setAllArticles] = useState<Article[]>([]);
   const [alerts, setAlerts] = useState<Article[]>([]);
   const [runs, setRuns] = useState<IngestionRun[]>([]);
   const [webhookLogs, setWebhookLogs] = useState<WebhookLog[]>([]);
   const [searchMode, setSearchMode] = useState<string>("sql_filter");
 
-  const [langFilter, setLangFilter] = useState<string>("");
-  const [sourceTypeFilter, setSourceTypeFilter] = useState<string>("");
-  const [urgencyFilter, setUrgencyFilter] = useState<string>("");
-  const [deptFilter, setDeptFilter] = useState<string>("");
-  const [locationFilter, setLocationFilter] = useState<string>("");
-  const [search, setSearch] = useState<string>("");
+  const [langFilter, setLangFilter] = useState("");
+  const [sourceTypeFilter, setSourceTypeFilter] = useState("");
+  const [urgencyFilter, setUrgencyFilter] = useState("");
+  const [locationFilter, setLocationFilter] = useState("");
+  const [search, setSearch] = useState("");
+  const [dbSearch, setDbSearch] = useState("");
+  const [selectedArticle, setSelectedArticle] = useState<Article | null>(null);
 
-  const [ytUrl, setYtUrl] = useState<string>("");
-  const [ytLang, setYtLang] = useState<string>("en");
+  const [ytUrl, setYtUrl] = useState("");
+  const [ytLang, setYtLang] = useState("en");
   const [ytBusy, setYtBusy] = useState(false);
   const [webhookBusy, setWebhookBusy] = useState(false);
-  const [copiedCron, setCopiedCron] = useState(false);
-  const [expandedTranscriptId, setExpandedTranscriptId] = useState<number | null>(null);
-  const [expandedRunId, setExpandedRunId] = useState<number | null>(null);
-
   const [loading, setLoading] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
   const [progress, setProgress] = useState<LiveProgress>(INITIAL_PROGRESS);
@@ -446,28 +411,22 @@ export default function HomePage() {
       if (langFilter) qs.set("language", langFilter);
       if (sourceTypeFilter) qs.set("source_type", sourceTypeFilter);
       if (urgencyFilter) qs.set("urgency", urgencyFilter);
-      if (deptFilter) qs.set("department", deptFilter);
       if (locationFilter) qs.set("location", locationFilter);
       if (search.trim()) qs.set("q", search.trim());
 
-      const [hRes, sRes, srcRes, aRes, alRes, rRes, wRes] = await Promise.all([
+      const [hRes, sRes, srcRes, aRes, allARes, alRes, rRes, wRes] = await Promise.all([
         fetch("/api/py/health"),
         fetch("/api/py/stats"),
         fetch("/api/py/sources"),
         fetch(`/api/py/articles?${qs.toString()}`),
+        fetch("/api/py/articles?limit=200"),
         fetch("/api/py/alerts"),
         fetch("/api/py/ingest/runs"),
         fetch("/api/py/alerts/webhooks"),
       ]);
-
-      const [hJ, sJ, srcJ, aJ, alJ, rJ, wJ] = await Promise.all([
-        hRes.json(),
-        sRes.json(),
-        srcRes.json(),
-        aRes.json(),
-        alRes.json(),
-        rRes.json(),
-        wRes.json(),
+      const [hJ, sJ, srcJ, aJ, allAJ, alJ, rJ, wJ] = await Promise.all([
+        hRes.json(), sRes.json(), srcRes.json(), aRes.json(),
+        allARes.json(), alRes.json(), rRes.json(), wRes.json(),
       ]);
 
       setHealth(hJ);
@@ -477,13 +436,14 @@ export default function HomePage() {
         setArticles(aJ.articles || []);
         setSearchMode(aJ.search_mode || "sql_filter");
       }
+      if (allARes.ok) setAllArticles(allAJ.articles || []);
       if (alRes.ok) setAlerts(alJ.alerts || []);
       if (rRes.ok) setRuns(rJ.runs || []);
       if (wRes.ok) setWebhookLogs(wJ.webhooks || []);
     } finally {
       setLoading(false);
     }
-  }, [langFilter, sourceTypeFilter, urgencyFilter, deptFilter, locationFilter, search]);
+  }, [langFilter, sourceTypeFilter, urgencyFilter, locationFilter, search]);
 
   useEffect(() => {
     loadAll();
@@ -496,10 +456,9 @@ export default function HomePage() {
       ...INITIAL_PROGRESS,
       open: true,
       running: true,
-      percent: 5,
-      currentLabel: "Acquiring DB lock (preventing cron clash)...",
+      percent: 8,
+      currentLabel: "Starting live fetch...",
     });
-
     try {
       const lockRes = await fetch("/api/py/ingest/lock/acquire?source=manual", { method: "POST" });
       if (lockRes.status === 409) {
@@ -507,52 +466,38 @@ export default function HomePage() {
           ...p,
           running: false,
           percent: 100,
-          currentLabel: "Sync already running",
-          error: "A scheduled cron or manual sync is already running. Try again in a few seconds.",
+          currentLabel: "Already syncing",
+          error: "Another sync is running right now. Try again in a few seconds.",
         }));
         return;
       }
 
-      let fetched = 0;
-      let added = 0;
-      let updated = 0;
-      let skipped = 0;
-      let alertCount = 0;
+      let fetched = 0, added = 0, updated = 0, skipped = 0, alertCount = 0;
       const doneLangs: string[] = [];
-      let allDetails: RunDetail[] = [];
+      let details: RunDetail[] = [];
 
       for (let i = 0; i < LANG_ORDER.length; i++) {
         const lang = LANG_ORDER[i];
         setProgress((p) => ({
           ...p,
-          percent: 10 + i * 20,
-          currentLabel: `Fetching 2 news + 1 YouTube (${lang.label})...`,
+          percent: 12 + i * 20,
+          currentLabel: `Fetching ${lang.label}...`,
         }));
-
-        const stepRes = await fetch(`/api/py/ingest/step?language=${lang.code}&per_feed=2`, {
-          method: "POST",
-        });
+        const stepRes = await fetch(`/api/py/ingest/step?language=${lang.code}&per_feed=1`, { method: "POST" });
         const step = await stepRes.json();
         if (!stepRes.ok) throw new Error(step.detail || `Failed on ${lang.label}`);
-
         fetched += step.fetched_count || 0;
         added += step.new_count || 0;
         updated += step.updated_count || 0;
         skipped += step.skipped_count || 0;
         alertCount += step.alert_count || 0;
         doneLangs.push(lang.code);
-        allDetails = [...(step.details || step.previews || []), ...allDetails].slice(0, 24);
-
+        details = [...(step.details || []), ...details].slice(0, 24);
         setProgress((p) => ({
           ...p,
-          percent: 10 + (i + 1) * 20,
+          percent: 12 + (i + 1) * 20,
           completedLangs: [...doneLangs],
-          fetched,
-          added,
-          updated,
-          skipped,
-          alerts: alertCount,
-          previews: allDetails.slice(0, 8),
+          fetched, added, updated, skipped, alerts: alertCount,
         }));
       }
 
@@ -561,21 +506,15 @@ export default function HomePage() {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
-          fetched_count: fetched,
-          new_count: added,
-          updated_count: updated,
-          skipped_count: skipped,
-          alert_count: alertCount,
-          duration_ms: durationMs,
-          details: allDetails,
+          fetched_count: fetched, new_count: added, updated_count: updated,
+          skipped_count: skipped, alert_count: alertCount, duration_ms: durationMs, details,
         }),
       });
-
       setProgress((p) => ({
         ...p,
         running: false,
         percent: 100,
-        currentLabel: `Done in ${(durationMs / 1000).toFixed(1)}s — retention cap enforced & lock released`,
+        currentLabel: `Done in ${(durationMs / 1000).toFixed(1)}s`,
       }));
       await loadAll();
     } catch (err) {
@@ -587,20 +526,8 @@ export default function HomePage() {
       setProgress((p) => ({
         ...p,
         running: false,
-        error: err instanceof Error ? err.message : "Live fetch failed",
+        error: err instanceof Error ? err.message : "Fetch failed",
       }));
-    }
-  };
-
-  const handleAlertStatus = async (id: number, status: "ACKNOWLEDGED" | "ESCALATED") => {
-    const res = await fetch(`/api/py/articles/${id}/status`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ alert_status: status }),
-    });
-    if (res.ok) {
-      flash(`Alert #${id} marked ${status}.`);
-      loadAll();
     }
   };
 
@@ -616,21 +543,27 @@ export default function HomePage() {
       });
       const data = await res.json();
       if (!res.ok) {
-        flash(data.detail || "Could not analyze YouTube URL.");
+        flash(data.detail || "Could not analyze video.");
         return;
       }
-      const modeLabel =
-        data.transcript_status === "FULL_TRANSCRIPT"
-          ? `Full transcript (${data.transcript_chars} chars)`
-          : "Metadata fallback";
-      flash(`YouTube ${data.action}: "${data.title}" — ${modeLabel}`);
+      flash(`Saved "${data.title}" (${data.transcript_status === "FULL_TRANSCRIPT" ? "Transcript extracted" : "Metadata only"}).`);
       setYtUrl("");
       setSourceTypeFilter("YOUTUBE");
       await loadAll();
-    } catch {
-      flash("Network error while analyzing YouTube URL.");
     } finally {
       setYtBusy(false);
+    }
+  };
+
+  const handleAlertStatus = async (id: number, status: "ACKNOWLEDGED" | "ESCALATED") => {
+    const res = await fetch(`/api/py/articles/${id}/status`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ alert_status: status }),
+    });
+    if (res.ok) {
+      flash(`Alert #${id} marked ${status}.`);
+      loadAll();
     }
   };
 
@@ -645,20 +578,12 @@ export default function HomePage() {
       });
       const data = await res.json();
       if (res.ok) {
-        flash(`Webhook ${data.delivery_status}: signed with ${String(data.signature || "").slice(0, 22)}...`);
-        await loadAll();
-      } else {
-        flash(data.detail || "Webhook test failed.");
+        flash(`Webhook ${data.delivery_status} (HMAC-SHA256 logged in Database → Webhooks).`);
+        loadAll();
       }
     } finally {
       setWebhookBusy(false);
     }
-  };
-
-  const copyCronUrl = () => {
-    navigator.clipboard.writeText(CRON_ENDPOINT).catch(() => {});
-    setCopiedCron(true);
-    setTimeout(() => setCopiedCron(false), 2000);
   };
 
   const navItems: Array<{
@@ -668,28 +593,39 @@ export default function HomePage() {
     badge?: number;
   }> = [
     { id: "feed", label: "Live Feed", icon: Newspaper },
+    { id: "database", label: "Database", icon: Database },
     { id: "alerts", label: "Alerts", icon: AlertTriangle, badge: stats?.open_alerts || 0 },
     { id: "sources", label: "Sources", icon: Layers },
     { id: "analytics", label: "Analytics", icon: BarChart3 },
-    { id: "runs", label: "Automation", icon: Clock },
   ];
 
-  const departments = Object.keys(stats?.by_department || {});
   const locations = Object.keys(stats?.by_location || {});
   const storage = stats?.storage;
+  const filteredDbArticles = allArticles.filter((a) => {
+    if (!dbSearch.trim()) return true;
+    const q = dbSearch.toLowerCase();
+    return (
+      (a.english_title || "").toLowerCase().includes(q) ||
+      (a.source || "").toLowerCase().includes(q) ||
+      (a.location || "").toLowerCase().includes(q) ||
+      cleanDomain(a.url).includes(q)
+    );
+  });
 
   return (
-    <div className="min-h-screen flex bg-[#070b14] text-slate-100">
-      {/* Desktop Sidebar */}
-      <aside className="hidden lg:flex flex-col justify-between w-60 shrink-0 border-r border-white/[0.07] bg-[#0a0f1c] p-4 sticky top-0 h-screen">
+    <div className="min-h-screen flex bg-[#f4f8ff] text-slate-900 relative overflow-x-hidden">
+      <FloatingShapes />
+
+      {/* Clean White Left Sidebar */}
+      <aside className="hidden lg:flex flex-col justify-between w-60 shrink-0 border-r border-blue-100 bg-white/85 backdrop-blur-md p-4 sticky top-0 h-screen z-20">
         <div className="space-y-6">
           <div className="flex items-center gap-3 px-2 pt-1">
-            <div className="w-9 h-9 rounded-xl bg-gradient-to-br from-sky-500 to-indigo-600 flex items-center justify-center shadow-lg shadow-sky-500/25">
+            <div className="w-9 h-9 rounded-xl bg-gradient-to-br from-blue-600 to-sky-500 flex items-center justify-center shadow-md shadow-blue-500/25">
               <Radio className="w-5 h-5 text-white" />
             </div>
             <div>
-              <p className="text-sm font-bold text-white leading-none">NewsRadar</p>
-              <p className="text-[11px] text-slate-400 mt-1">Media Intelligence</p>
+              <p className="text-sm font-bold text-slate-900 leading-none">NewsRadar</p>
+              <p className="text-[11px] text-slate-500 mt-1">Media Intelligence</p>
             </div>
           </div>
 
@@ -703,16 +639,16 @@ export default function HomePage() {
                   onClick={() => setView(item.id)}
                   className={`w-full flex items-center justify-between px-3 py-2.5 rounded-xl text-sm font-medium transition cursor-pointer ${
                     active
-                      ? "bg-sky-500/15 text-white border border-sky-400/25"
-                      : "text-slate-400 hover:text-white hover:bg-white/[0.04] border border-transparent"
+                      ? "bg-blue-600 text-white shadow-md shadow-blue-600/20"
+                      : "text-slate-600 hover:text-blue-700 hover:bg-blue-50"
                   }`}
                 >
                   <span className="flex items-center gap-3">
-                    <Icon className={`w-4 h-4 ${active ? "text-sky-400" : "text-slate-500"}`} />
+                    <Icon className={`w-4 h-4 ${active ? "text-white" : "text-slate-400"}`} />
                     {item.label}
                   </span>
                   {item.badge ? (
-                    <span className="px-1.5 py-0.5 text-[10px] font-bold rounded-full bg-rose-500 text-white">
+                    <span className={`px-1.5 py-0.5 text-[10px] font-bold rounded-full ${active ? "bg-white text-blue-700" : "bg-rose-500 text-white"}`}>
                       {item.badge}
                     </span>
                   ) : null}
@@ -722,267 +658,142 @@ export default function HomePage() {
           </nav>
         </div>
 
-        <div className="space-y-3 pt-4 border-t border-white/[0.07] text-[11px]">
-          <div className="px-3 py-2.5 rounded-xl bg-white/[0.03] border border-white/[0.06] space-y-1.5">
+        <div className="space-y-2.5 pt-4 border-t border-blue-100 text-[11px]">
+          <div className="px-3 py-2.5 rounded-xl bg-blue-50/70 border border-blue-100 space-y-1.5">
             <div className="flex justify-between">
-              <span className="text-slate-400">API</span>
-              <span className="text-emerald-300 font-medium">{health.status === "healthy" ? "Online" : health.status}</span>
+              <span className="text-slate-500">Status</span>
+              <span className="text-emerald-600 font-semibold">{health.status === "healthy" ? "Online" : health.status}</span>
             </div>
             <div className="flex justify-between">
-              <span className="text-slate-400">Database</span>
-              <span className="capitalize text-sky-300">{health.db_mode || "auto"}</span>
+              <span className="text-slate-500">Database</span>
+              <span className="capitalize text-blue-700 font-medium">{health.db_mode || "auto"}</span>
             </div>
             <div className="flex justify-between">
-              <span className="text-slate-400">Storage</span>
-              <span className="font-mono text-slate-200">{storage?.articles ?? 0}/{storage?.articles_cap ?? 200}</span>
-            </div>
-            <div className="flex justify-between">
-              <span className="text-slate-400">Gemini</span>
-              <span className={health.has_gemini_key ? "text-emerald-300" : "text-amber-300"}>
-                {health.has_gemini_key ? "Connected" : "Fallback"}
-              </span>
+              <span className="text-slate-500">Stored</span>
+              <span className="font-mono text-slate-700">{storage?.articles ?? 0}/{storage?.articles_cap ?? 200}</span>
             </div>
           </div>
           <a
             href="/api/py/docs"
             target="_blank"
             rel="noreferrer"
-            className="w-full flex items-center justify-center gap-1.5 py-2 rounded-xl bg-white/[0.04] hover:bg-white/[0.08] border border-white/[0.06] text-sky-300"
+            className="w-full flex items-center justify-center gap-1.5 py-2 rounded-xl bg-white hover:bg-blue-50 border border-blue-100 text-blue-600 font-medium transition"
           >
-            Swagger Docs <ExternalLink className="w-3 h-3" />
+            API Docs <ExternalLink className="w-3 h-3" />
           </a>
         </div>
       </aside>
 
       {/* Main Content */}
-      <div className="flex-1 min-w-0 flex flex-col">
-        <header className="sticky top-0 z-30 h-16 border-b border-white/[0.07] bg-[#070b14]/85 backdrop-blur-xl px-4 sm:px-6 lg:px-8 flex items-center justify-between gap-3">
-          <div className="min-w-0">
-            <h1 className="text-base sm:text-lg font-semibold text-white truncate">
-              {navItems.find((n) => n.id === view)?.label}
-            </h1>
-            <p className="hidden sm:block text-xs text-slate-400">
-              8 live sources (4 News RSS + 4 YouTube) • Minimal load (200 row cap) • 6-hr cron
-            </p>
-          </div>
-          <div className="flex items-center gap-2 shrink-0">
+      <div className="flex-1 min-w-0 flex flex-col relative z-10">
+        <header className="sticky top-0 z-20 h-16 border-b border-blue-100 bg-white/80 backdrop-blur-md px-4 sm:px-6 lg:px-8 flex items-center justify-between gap-3">
+          <h1 className="text-base sm:text-lg font-bold text-slate-900">
+            {navItems.find((n) => n.id === view)?.label}
+          </h1>
+          <div className="flex items-center gap-2">
             <button
               onClick={loadAll}
               disabled={loading}
-              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-white/[0.05] hover:bg-white/[0.09] border border-white/[0.08] text-xs text-slate-200 cursor-pointer disabled:opacity-50"
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-white hover:bg-blue-50 border border-blue-100 text-xs font-medium text-slate-700 cursor-pointer disabled:opacity-50"
             >
-              <RefreshCw className={`w-3.5 h-3.5 ${loading ? "animate-spin" : ""}`} />
+              <RefreshCw className={`w-3.5 h-3.5 ${loading ? "animate-spin text-blue-600" : ""}`} />
               <span className="hidden sm:inline">Refresh</span>
             </button>
             <button
               onClick={handleFetchLiveNow}
               disabled={progress.running}
-              className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-xl bg-sky-500 hover:bg-sky-400 text-white text-xs font-semibold shadow-lg shadow-sky-500/20 cursor-pointer disabled:opacity-60"
+              className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-xl bg-blue-600 hover:bg-blue-700 text-white text-xs font-semibold shadow-md shadow-blue-600/20 cursor-pointer disabled:opacity-60"
             >
-              {progress.running ? (
-                <>
-                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                  Fetching...
-                </>
-              ) : (
-                <>
-                  <Play className="w-3.5 h-3.5" />
-                  Fetch Live Now
-                </>
-              )}
+              {progress.running ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Play className="w-3.5 h-3.5" />}
+              {progress.running ? "Fetching..." : "Fetch Live Now"}
             </button>
           </div>
         </header>
 
         <main className="flex-1 max-w-6xl w-full mx-auto px-4 sm:px-6 lg:px-8 py-6 pb-24 lg:pb-10 space-y-5">
           {notice && (
-            <div className="p-3 rounded-2xl bg-sky-950/50 border border-sky-400/35 text-sky-200 text-xs flex items-center gap-2">
-              <CheckCircle2 className="w-4 h-4 text-sky-400 shrink-0" />
+            <div className="p-3 rounded-2xl bg-blue-50 border border-blue-200 text-blue-800 text-xs flex items-center gap-2 shadow-sm">
+              <CheckCircle2 className="w-4 h-4 text-blue-600 shrink-0" />
               <span>{notice}</span>
             </div>
           )}
 
-          {/* Live Fetch Progress Panel */}
           {progress.open && (
-            <section className="rounded-3xl border border-sky-400/30 bg-[#0d1424] p-5 space-y-4 shadow-xl shadow-sky-950/30">
-              <div className="flex items-start justify-between gap-3">
-                <div>
-                  <h2 className="text-sm font-semibold text-white flex items-center gap-2">
-                    {progress.running ? (
-                      <Loader2 className="w-4 h-4 text-sky-400 animate-spin" />
-                    ) : progress.error ? (
-                      <AlertTriangle className="w-4 h-4 text-rose-400" />
-                    ) : (
-                      <CheckCircle2 className="w-4 h-4 text-emerald-400" />
-                    )}
-                    Live Ingestion Pipeline (Minimal Load: 2 News + 1 YT / lang)
-                  </h2>
-                  <p className="text-xs text-slate-400 mt-0.5">{progress.currentLabel}</p>
+            <section className="rounded-3xl border border-blue-200 bg-white/95 p-5 space-y-3 shadow-md">
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex items-center gap-2 text-sm font-semibold text-slate-900">
+                  {progress.running ? <Loader2 className="w-4 h-4 text-blue-600 animate-spin" /> : progress.error ? <AlertTriangle className="w-4 h-4 text-rose-500" /> : <CheckCircle2 className="w-4 h-4 text-emerald-500" />}
+                  {progress.currentLabel}
                 </div>
                 {!progress.running && (
-                  <button
-                    onClick={() => setProgress(INITIAL_PROGRESS)}
-                    className="p-1 rounded-lg text-slate-400 hover:text-white cursor-pointer"
-                  >
-                    <X className="w-4 h-4" />
-                  </button>
+                  <button onClick={() => setProgress(INITIAL_PROGRESS)} className="p-1 text-slate-400 hover:text-slate-700 cursor-pointer"><X className="w-4 h-4" /></button>
                 )}
               </div>
-
-              <div className="space-y-1.5">
-                <div className="h-2.5 rounded-full bg-white/[0.06] overflow-hidden">
-                  <div
-                    className={`h-full rounded-full transition-all duration-500 ${
-                      progress.error ? "bg-rose-500" : "bg-gradient-to-r from-sky-500 via-indigo-500 to-emerald-400"
-                    }`}
-                    style={{ width: `${progress.percent}%` }}
-                  />
-                </div>
-                <div className="flex flex-wrap items-center justify-between gap-2 text-[11px]">
-                  <div className="flex items-center gap-2">
-                    {LANG_ORDER.map((l) => {
-                      const done = progress.completedLangs.includes(l.code);
-                      return (
-                        <span
-                          key={l.code}
-                          className={`px-2 py-0.5 rounded-full font-medium ${
-                            done ? "bg-emerald-500/20 text-emerald-300" : "bg-white/[0.05] text-slate-500"
-                          }`}
-                        >
-                          {done ? "✓ " : ""}{l.label}
-                        </span>
-                      );
-                    })}
-                  </div>
-                  <span className="font-mono text-sky-300">{progress.percent}%</span>
-                </div>
+              <div className="h-2 rounded-full bg-blue-100 overflow-hidden">
+                <div className={`h-full rounded-full transition-all duration-500 ${progress.error ? "bg-rose-500" : "bg-gradient-to-r from-blue-600 to-sky-400"}`} style={{ width: `${progress.percent}%` }} />
               </div>
-
-              <div className="grid grid-cols-2 sm:grid-cols-5 gap-2.5 text-center text-xs">
-                <div className="rounded-xl bg-black/30 border border-white/[0.06] p-2.5">
-                  <p className="font-mono text-base font-bold text-white">{progress.fetched}</p>
-                  <p className="text-[10px] text-slate-400">Checked</p>
-                </div>
-                <div className="rounded-xl bg-black/30 border border-white/[0.06] p-2.5">
-                  <p className="font-mono text-base font-bold text-sky-400">{progress.added}</p>
-                  <p className="text-[10px] text-slate-400">New Added</p>
-                </div>
-                <div className="rounded-xl bg-black/30 border border-white/[0.06] p-2.5">
-                  <p className="font-mono text-base font-bold text-amber-300">{progress.updated}</p>
-                  <p className="text-[10px] text-slate-400">Updated</p>
-                </div>
-                <div className="rounded-xl bg-black/30 border border-white/[0.06] p-2.5">
-                  <p className="font-mono text-base font-bold text-slate-300">{progress.skipped}</p>
-                  <p className="text-[10px] text-slate-400">Dupes Skipped</p>
-                </div>
-                <div className="rounded-xl bg-black/30 border border-white/[0.06] p-2.5 col-span-2 sm:col-span-1">
-                  <p className="font-mono text-base font-bold text-rose-400">{progress.alerts}</p>
-                  <p className="text-[10px] text-slate-400">Alerts</p>
-                </div>
-              </div>
-
-              {progress.error && (
-                <p className="text-xs text-rose-300 bg-rose-950/40 border border-rose-500/30 rounded-xl p-3">
-                  {progress.error}
-                </p>
-              )}
-
-              {progress.previews.length > 0 && (
-                <div className="space-y-1.5 pt-2 border-t border-white/[0.06]">
-                  <p className="text-[10px] uppercase tracking-wider text-slate-500">
-                    What Happened in This Run
-                  </p>
-                  {progress.previews.map((pv, idx) => (
-                    <div key={idx} className="flex items-center justify-between gap-2 text-xs">
-                      <span className="truncate text-slate-200">
-                        <span className="text-slate-500 font-mono mr-1.5">[{pv.domain || "web"}]</span>
-                        {pv.title}
-                      </span>
-                      <span
-                        className={`shrink-0 px-2 py-0.5 rounded-full text-[9px] font-bold ${
-                          pv.action === "UPDATED"
-                            ? "bg-amber-500/20 text-amber-300"
-                            : pv.action === "SKIPPED"
-                            ? "bg-slate-600/30 text-slate-300"
-                            : "bg-sky-500/20 text-sky-300"
-                        }`}
-                      >
-                        {pv.action}
-                      </span>
-                    </div>
+              <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-600">
+                <div className="flex gap-1.5">
+                  {LANG_ORDER.map((l) => (
+                    <span key={l.code} className={`px-2 py-0.5 rounded-full font-medium ${progress.completedLangs.includes(l.code) ? "bg-emerald-50 text-emerald-700 border border-emerald-200" : "bg-slate-100 text-slate-400"}`}>
+                      {progress.completedLangs.includes(l.code) ? "✓ " : ""}{l.label}
+                    </span>
                   ))}
                 </div>
-              )}
+                <span className="font-mono">Checked {progress.fetched} • +{progress.added} new • ↻{progress.updated} • ↷{progress.skipped} dupes</span>
+              </div>
+              {progress.error && <p className="text-xs text-rose-600">{progress.error}</p>}
             </section>
           )}
 
-          {/* TAB 1: LIVE FEED */}
+          {/* 1. LIVE FEED */}
           {view === "feed" && (
             <>
-              <form
-                onSubmit={handleAnalyzeYouTube}
-                className="rounded-2xl border border-rose-500/20 bg-[#0d1424] p-3.5 flex flex-col sm:flex-row items-stretch sm:items-center gap-2.5"
-              >
-                <div className="flex items-center gap-2 text-xs text-rose-300 font-medium shrink-0 px-1">
-                  <Video className="w-4 h-4 text-rose-400" />
-                  <span>YouTube URL</span>
+              <form onSubmit={handleAnalyzeYouTube} className="rounded-2xl border border-blue-100 bg-white/90 p-3 shadow-sm flex flex-col sm:flex-row items-stretch sm:items-center gap-2">
+                <div className="flex items-center gap-1.5 text-xs font-semibold text-blue-700 px-1.5 shrink-0">
+                  <Video className="w-4 h-4" />
+                  <span>YouTube</span>
                 </div>
                 <input
                   value={ytUrl}
                   onChange={(e) => setYtUrl(e.target.value)}
-                  placeholder="Paste any public YouTube video link (analyzed directly with Gemini 3.1 Flash-Lite)..."
-                  className="flex-1 px-3 py-2 rounded-xl bg-black/30 border border-white/[0.08] text-xs text-white placeholder-slate-500 focus:outline-none focus:border-rose-400"
+                  placeholder="Paste any public YouTube video link to summarize..."
+                  className="flex-1 px-3 py-2 rounded-xl bg-slate-50 border border-slate-200 text-xs text-slate-900 placeholder-slate-400 focus:outline-none focus:border-blue-500 focus:bg-white"
                 />
-                <select
-                  value={ytLang}
-                  onChange={(e) => setYtLang(e.target.value)}
-                  className="px-2.5 py-2 rounded-xl bg-black/30 border border-white/[0.08] text-xs text-slate-200 focus:outline-none focus:border-rose-400"
-                >
+                <select value={ytLang} onChange={(e) => setYtLang(e.target.value)} className="px-2.5 py-2 rounded-xl bg-slate-50 border border-slate-200 text-xs text-slate-700 focus:outline-none focus:border-blue-500">
                   <option value="en">EN</option>
                   <option value="hi">HI</option>
                   <option value="ta">TA</option>
                   <option value="pa">PA</option>
                 </select>
-                <button
-                  type="submit"
-                  disabled={ytBusy || !ytUrl.trim()}
-                  className="px-3.5 py-2 rounded-xl bg-rose-600 hover:bg-rose-500 text-white text-xs font-semibold shrink-0 cursor-pointer disabled:opacity-50 inline-flex items-center justify-center gap-1.5"
-                >
+                <button type="submit" disabled={ytBusy || !ytUrl.trim()} className="inline-flex items-center justify-center gap-1.5 px-4 py-2 rounded-xl bg-blue-600 hover:bg-blue-700 text-white text-xs font-semibold cursor-pointer disabled:opacity-50 shrink-0">
                   {ytBusy ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Sparkles className="w-3.5 h-3.5" />}
                   {ytBusy ? "Analyzing..." : "Analyze"}
                 </button>
               </form>
 
-              <div className="rounded-2xl border border-white/[0.08] bg-[#0d1424] p-4 space-y-3">
+              <div className="rounded-2xl border border-blue-100 bg-white/90 p-3.5 shadow-sm flex flex-col gap-3">
                 <div className="flex flex-wrap items-center justify-between gap-2">
-                  <div className="flex flex-wrap items-center gap-1.5">
+                  <div className="flex flex-wrap gap-1.5">
                     {["", "en", "hi", "ta", "pa"].map((code) => (
                       <button
                         key={code || "all"}
                         onClick={() => setLangFilter(code)}
-                        className={`px-3 py-1.5 rounded-lg text-xs font-medium transition cursor-pointer ${
-                          langFilter === code
-                            ? "bg-sky-500 text-white"
-                            : "bg-white/[0.04] text-slate-400 hover:text-white"
+                        className={`px-3 py-1.5 rounded-lg text-xs font-medium cursor-pointer transition ${
+                          langFilter === code ? "bg-blue-600 text-white" : "bg-blue-50/70 text-slate-600 hover:bg-blue-100"
                         }`}
                       >
-                        {code ? LANG_LABEL[code] : "All Languages"}
+                        {code ? LANG_LABEL[code] : "All"}
                       </button>
                     ))}
                   </div>
-                  <div className="flex items-center gap-1.5">
-                    {[
-                      { id: "", label: "All Sources" },
-                      { id: "NEWS_RSS", label: "News RSS" },
-                      { id: "YOUTUBE", label: "YouTube" },
-                    ].map((s) => (
+                  <div className="flex gap-1.5">
+                    {[{ id: "", label: "All Types" }, { id: "NEWS_RSS", label: "News" }, { id: "YOUTUBE", label: "YouTube" }].map((s) => (
                       <button
-                        key={s.id || "all-src"}
+                        key={s.id || "t"}
                         onClick={() => setSourceTypeFilter(s.id)}
-                        className={`px-2.5 py-1.5 rounded-lg text-xs font-medium transition cursor-pointer ${
-                          sourceTypeFilter === s.id
-                            ? "bg-rose-500/20 text-rose-200 border border-rose-500/35"
-                            : "bg-white/[0.04] text-slate-400 hover:text-white border border-transparent"
+                        className={`px-2.5 py-1.5 rounded-lg text-xs font-medium cursor-pointer transition ${
+                          sourceTypeFilter === s.id ? "bg-sky-100 text-blue-700 border border-blue-200" : "bg-slate-100 text-slate-600 hover:bg-slate-200"
                         }`}
                       >
                         {s.label}
@@ -990,159 +801,79 @@ export default function HomePage() {
                     ))}
                   </div>
                 </div>
-                <div className="grid grid-cols-1 sm:grid-cols-12 gap-2.5">
-                  <div className="relative sm:col-span-4">
-                    <Search className="w-4 h-4 text-slate-500 absolute left-3 top-2.5" />
+                <div className="grid grid-cols-1 sm:grid-cols-12 gap-2">
+                  <div className="relative sm:col-span-6">
+                    <Search className="w-4 h-4 text-slate-400 absolute left-3 top-2.5" />
                     <input
                       value={search}
                       onChange={(e) => setSearch(e.target.value)}
-                      placeholder="Full-text search headlines & transcripts..."
-                      className="w-full pl-9 pr-14 py-2 rounded-xl bg-black/30 border border-white/[0.08] text-xs text-white placeholder-slate-500 focus:outline-none focus:border-sky-400"
+                      placeholder="Search headlines, transcripts..."
+                      className="w-full pl-9 pr-12 py-2 rounded-xl bg-slate-50 border border-slate-200 text-xs text-slate-900 placeholder-slate-400 focus:outline-none focus:border-blue-500 focus:bg-white"
                     />
                     {search.trim() && (
-                      <span className="absolute right-2 top-2 px-1.5 py-0.5 rounded text-[9px] font-mono bg-sky-500/20 text-sky-300">
+                      <span className="absolute right-2 top-2 px-1.5 py-0.5 rounded text-[9px] font-mono bg-blue-100 text-blue-700">
                         {searchMode === "postgres_fts" ? "FTS" : "SQL"}
                       </span>
                     )}
                   </div>
-                  <select
-                    value={urgencyFilter}
-                    onChange={(e) => setUrgencyFilter(e.target.value)}
-                    className="sm:col-span-2 px-3 py-2 rounded-xl bg-black/30 border border-white/[0.08] text-xs text-slate-200 focus:outline-none focus:border-sky-400"
-                  >
+                  <select value={urgencyFilter} onChange={(e) => setUrgencyFilter(e.target.value)} className="sm:col-span-3 px-3 py-2 rounded-xl bg-slate-50 border border-slate-200 text-xs text-slate-700 focus:outline-none focus:border-blue-500">
                     <option value="">All Urgencies</option>
                     <option value="CRITICAL">Critical</option>
                     <option value="HIGH">High</option>
                     <option value="MEDIUM">Medium</option>
                     <option value="LOW">Low</option>
                   </select>
-                  <select
-                    value={deptFilter}
-                    onChange={(e) => setDeptFilter(e.target.value)}
-                    className="sm:col-span-3 px-3 py-2 rounded-xl bg-black/30 border border-white/[0.08] text-xs text-slate-200 focus:outline-none focus:border-sky-400"
-                  >
-                    <option value="">All Departments</option>
-                    {departments.map((d) => (
-                      <option key={d} value={d}>{d}</option>
-                    ))}
-                  </select>
-                  <select
-                    value={locationFilter}
-                    onChange={(e) => setLocationFilter(e.target.value)}
-                    className="sm:col-span-3 px-3 py-2 rounded-xl bg-black/30 border border-white/[0.08] text-xs text-slate-200 focus:outline-none focus:border-sky-400"
-                  >
+                  <select value={locationFilter} onChange={(e) => setLocationFilter(e.target.value)} className="sm:col-span-3 px-3 py-2 rounded-xl bg-slate-50 border border-slate-200 text-xs text-slate-700 focus:outline-none focus:border-blue-500">
                     <option value="">All Locations</option>
-                    {locations.map((loc) => (
-                      <option key={loc} value={loc}>{loc}</option>
-                    ))}
+                    {locations.map((loc) => <option key={loc} value={loc}>{loc}</option>)}
                   </select>
                 </div>
               </div>
 
               {articles.length === 0 ? (
-                <div className="rounded-3xl border border-dashed border-white/[0.1] bg-[#0d1424]/60 p-12 text-center space-y-3">
-                  <Globe className="w-8 h-8 text-sky-500/70 mx-auto" />
-                  <p className="text-sm font-medium text-white">Database is clean — no articles yet</p>
-                  <p className="text-xs text-slate-400 max-w-md mx-auto">
-                    Click <strong>Fetch Live Now</strong> to pull 2 news + 1 YouTube clip per language (EN, HI, TA, PA).
-                  </p>
+                <div className="rounded-3xl border border-dashed border-blue-200 bg-white/80 p-12 text-center space-y-2">
+                  <Globe className="w-8 h-8 text-blue-400 mx-auto" />
+                  <p className="text-sm font-semibold text-slate-800">No articles yet</p>
+                  <p className="text-xs text-slate-500">Click <strong>Fetch Live Now</strong> to pull fresh EN, HI, TA &amp; PA updates.</p>
                 </div>
               ) : (
                 <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
                   {articles.map((a) => (
                     <article
                       key={a.id}
-                      className="rounded-3xl border border-white/[0.08] bg-[#0d1424] p-5 flex flex-col justify-between gap-3 hover:border-sky-400/30 transition"
+                      onClick={() => setSelectedArticle(a)}
+                      className="rounded-3xl border border-blue-100 bg-white/90 hover:border-blue-300 hover:shadow-md p-5 flex flex-col justify-between gap-3 transition cursor-pointer"
                     >
-                      <div className="space-y-2.5">
-                        <div className="flex flex-wrap items-center gap-1.5 text-[10px] font-medium">
+                      <div className="space-y-2">
+                        <div className="flex flex-wrap items-center gap-1.5 text-[10px] font-semibold">
                           {a.source_type === "YOUTUBE" && (
-                            <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-rose-500/20 text-rose-200 border border-rose-500/35">
-                              <Video className="w-2.5 h-2.5" />
-                              YouTube
+                            <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-rose-50 text-rose-700 border border-rose-200">
+                              <Video className="w-2.5 h-2.5" /> YouTube
                             </span>
                           )}
-                          {a.source_type === "YOUTUBE" && (
-                            <span
-                              className={`px-2 py-0.5 rounded-full border ${
-                                a.transcript_status === "FULL_TRANSCRIPT"
-                                  ? "bg-emerald-500/15 text-emerald-300 border-emerald-500/25"
-                                  : "bg-amber-500/15 text-amber-200 border-amber-500/25"
-                              }`}
-                            >
-                              {a.transcript_status === "FULL_TRANSCRIPT" ? "Transcript" : "Metadata Only"}
-                            </span>
-                          )}
-                          <span className="px-2 py-0.5 rounded-full bg-indigo-500/15 text-indigo-300 border border-indigo-500/25">
+                          <span className="px-2 py-0.5 rounded-full bg-blue-50 text-blue-700 border border-blue-200">
                             {LANG_LABEL[a.language] || a.language.toUpperCase()}
                           </span>
-                          <span className={`px-2 py-0.5 rounded-full border ${URGENCY_STYLE[a.urgency] || URGENCY_STYLE.LOW}`}>
+                          <span className={`px-2 py-0.5 rounded-full border ${URGENCY_BADGE[a.urgency] || URGENCY_BADGE.LOW}`}>
                             {a.urgency}
                           </span>
-                          <span className={`px-2 py-0.5 rounded-full border ${SENTIMENT_STYLE[a.sentiment] || SENTIMENT_STYLE.NEUTRAL}`}>
+                          <span className={`px-2 py-0.5 rounded-full border ${SENTIMENT_BADGE[a.sentiment] || SENTIMENT_BADGE.NEUTRAL}`}>
                             {a.sentiment}
                           </span>
                           {a.location && (
-                            <span className="inline-flex items-center gap-0.5 px-2 py-0.5 rounded-full bg-teal-500/15 text-teal-300 border border-teal-500/25">
-                              <MapPin className="w-2.5 h-2.5" />
-                              {a.location}
+                            <span className="inline-flex items-center gap-0.5 px-2 py-0.5 rounded-full bg-teal-50 text-teal-700 border border-teal-200">
+                              <MapPin className="w-2.5 h-2.5" /> {a.location}
                             </span>
                           )}
                         </div>
-                        <h2 className="text-sm font-semibold text-white leading-snug">
+                        <h2 className="text-sm font-semibold text-slate-900 leading-snug">
                           {a.english_title || a.original_title}
                         </h2>
-                        {a.language !== "en" && a.english_title !== a.original_title && (
-                          <p className="text-[11px] text-slate-500 line-clamp-1">
-                            Original: {a.original_title}
-                          </p>
-                        )}
-                        <p className="text-xs text-slate-300/90 leading-relaxed line-clamp-3">
-                          {a.summary}
-                        </p>
-                        {a.entities && (
-                          <div className="flex flex-wrap gap-1">
-                            {a.entities.split(",").map((e) => e.trim()).filter(Boolean).map((ent) => (
-                              <span
-                                key={ent}
-                                className="px-2 py-0.5 rounded-md bg-white/[0.04] text-[10px] text-slate-400 border border-white/[0.06]"
-                              >
-                                #{ent}
-                              </span>
-                            ))}
-                          </div>
-                        )}
-                        {a.transcript_text && (
-                          <div className="space-y-1.5">
-                            <button
-                              type="button"
-                              onClick={() =>
-                                setExpandedTranscriptId(expandedTranscriptId === a.id ? null : a.id)
-                              }
-                              className="text-[11px] font-medium text-emerald-300 hover:text-emerald-200 cursor-pointer"
-                            >
-                              {expandedTranscriptId === a.id ? "Hide Transcript" : "View Transcript"}
-                            </button>
-                            {expandedTranscriptId === a.id && (
-                              <div className="rounded-xl bg-black/35 border border-white/[0.07] p-3 text-[11px] text-slate-300 leading-relaxed max-h-40 overflow-y-auto">
-                                {a.transcript_text}
-                              </div>
-                            )}
-                          </div>
-                        )}
+                        <p className="text-xs text-slate-600 leading-relaxed line-clamp-2">{a.summary}</p>
                       </div>
-                      <div className="flex items-center justify-between gap-2 pt-3 border-t border-white/[0.06] text-[11px]">
-                        <span className="text-slate-400 truncate">
-                          {a.source} • <span className="font-mono text-slate-500">{cleanDomain(a.url)}</span>
-                        </span>
-                        <a
-                          href={a.url}
-                          target="_blank"
-                          rel="noreferrer"
-                          className="inline-flex items-center gap-1 text-sky-400 hover:text-sky-300 shrink-0"
-                        >
-                          Open <ExternalLink className="w-3 h-3" />
-                        </a>
+                      <div className="flex items-center justify-between gap-2 pt-3 border-t border-slate-100 text-[11px]">
+                        <span className="text-slate-500 truncate">{a.source} • <span className="font-mono">{cleanDomain(a.url)}</span></span>
+                        <span className="text-blue-600 font-medium shrink-0">Inspect →</span>
                       </div>
                     </article>
                   ))}
@@ -1151,120 +882,243 @@ export default function HomePage() {
             </>
           )}
 
-          {/* TAB 2: ALERTS */}
-          {view === "alerts" && (
-            alerts.length === 0 ? (
-              <div className="rounded-3xl border border-dashed border-white/[0.1] bg-[#0d1424]/60 p-12 text-center text-xs text-slate-400">
-                No HIGH or CRITICAL alerts detected yet.
-              </div>
-            ) : (
-              <div className="space-y-4">
-                {alerts.map((a) => (
-                  <div
-                    key={a.id}
-                    className={`rounded-3xl border p-5 space-y-3 ${
-                      a.urgency === "CRITICAL"
-                        ? "bg-rose-950/35 border-rose-500/45"
-                        : "bg-amber-950/20 border-amber-500/35"
-                    }`}
-                  >
-                    <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
-                      <div className="flex flex-wrap items-center gap-2">
-                        <span className={`px-2 py-0.5 rounded-full text-[10px] font-bold border ${URGENCY_STYLE[a.urgency]}`}>
-                          {a.urgency}
-                        </span>
-                        <span className="text-slate-300">{a.department}</span>
-                        <span className="text-slate-500">• {LANG_LABEL[a.language] || a.language}</span>
-                        <span className="text-slate-500">• {a.location || "India"}</span>
-                        <span className="px-2 py-0.5 rounded-full text-[10px] bg-white/[0.06] text-slate-300">
-                          {a.alert_status}
-                        </span>
-                      </div>
-                      <div className="flex items-center gap-2">
-                        <button
-                          onClick={() => handleAlertStatus(a.id, "ACKNOWLEDGED")}
-                          className="px-3 py-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-[11px] font-medium cursor-pointer"
-                        >
-                          Acknowledge
-                        </button>
-                        <button
-                          onClick={() => handleAlertStatus(a.id, "ESCALATED")}
-                          className="px-3 py-1.5 rounded-xl bg-rose-600 hover:bg-rose-500 text-white text-[11px] font-medium cursor-pointer"
-                        >
-                          Escalate
-                        </button>
-                      </div>
+          {/* 2. DATABASE EXPLORER (DEDICATED EXTRACTED DATA VIEW) */}
+          {view === "database" && (
+            <div className="space-y-4">
+              <div className="rounded-2xl border border-blue-100 bg-white/90 p-3.5 shadow-sm flex flex-wrap items-center justify-between gap-3">
+                <div className="flex gap-1.5">
+                  {([
+                    { id: "articles", label: `Articles (${allArticles.length})` },
+                    { id: "runs", label: `Runs (${runs.length})` },
+                    { id: "webhooks", label: `Webhooks (${webhookLogs.length})` },
+                  ] as Array<{ id: DbSubTab; label: string }>).map((tab) => (
+                    <button
+                      key={tab.id}
+                      onClick={() => setDbSubTab(tab.id)}
+                      className={`px-3.5 py-1.5 rounded-xl text-xs font-semibold cursor-pointer transition ${
+                        dbSubTab === tab.id ? "bg-blue-600 text-white" : "bg-blue-50 text-slate-600 hover:bg-blue-100"
+                      }`}
+                    >
+                      {tab.label}
+                    </button>
+                  ))}
+                </div>
+                {dbSubTab === "articles" && (
+                  <div className="flex items-center gap-2">
+                    <div className="relative">
+                      <Search className="w-3.5 h-3.5 text-slate-400 absolute left-2.5 top-2" />
+                      <input
+                        value={dbSearch}
+                        onChange={(e) => setDbSearch(e.target.value)}
+                        placeholder="Filter rows..."
+                        className="pl-8 pr-3 py-1.5 rounded-xl bg-slate-50 border border-slate-200 text-xs text-slate-900 placeholder-slate-400 focus:outline-none focus:border-blue-500 w-44"
+                      />
                     </div>
-                    <h3 className="text-sm font-semibold text-white">{a.english_title || a.original_title}</h3>
-                    <p className="text-xs text-slate-300">{a.summary}</p>
-                    {a.alert_reason && (
-                      <p className="text-xs text-amber-300 bg-black/25 rounded-xl px-3 py-2">
-                        <strong>Alert Trigger:</strong> {a.alert_reason}
-                      </p>
-                    )}
+                    <button
+                      onClick={() => exportArticlesCsv(filteredDbArticles)}
+                      disabled={filteredDbArticles.length === 0}
+                      className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold cursor-pointer disabled:opacity-50"
+                    >
+                      <Download className="w-3.5 h-3.5" /> CSV
+                    </button>
                   </div>
-                ))}
+                )}
               </div>
-            )
+
+              {dbSubTab === "articles" && (
+                <div className="rounded-3xl border border-blue-100 bg-white/95 shadow-sm overflow-hidden">
+                  <div className="overflow-x-auto">
+                    <table className="w-full text-xs text-left">
+                      <thead className="bg-blue-50/70 text-slate-600 border-b border-blue-100">
+                        <tr>
+                          <th className="py-3 px-4 font-semibold">ID</th>
+                          <th className="py-3 px-4 font-semibold">Type</th>
+                          <th className="py-3 px-4 font-semibold">Lang</th>
+                          <th className="py-3 px-4 font-semibold">Domain</th>
+                          <th className="py-3 px-4 font-semibold">Headline</th>
+                          <th className="py-3 px-4 font-semibold">Urgency</th>
+                          <th className="py-3 px-4 font-semibold">Location</th>
+                          <th className="py-3 px-4 font-semibold">Saved</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-slate-100">
+                        {filteredDbArticles.length === 0 ? (
+                          <tr><td colSpan={8} className="py-10 text-center text-slate-400">No rows in articles table.</td></tr>
+                        ) : (
+                          filteredDbArticles.map((a) => (
+                            <tr
+                              key={a.id}
+                              onClick={() => setSelectedArticle(a)}
+                              className="hover:bg-blue-50/50 cursor-pointer transition"
+                            >
+                              <td className="py-2.5 px-4 font-mono text-slate-400">#{a.id}</td>
+                              <td className="py-2.5 px-4">{SOURCE_TYPE_LABEL[a.source_type || "NEWS_RSS"]}</td>
+                              <td className="py-2.5 px-4 uppercase font-mono text-blue-700">{a.language}</td>
+                              <td className="py-2.5 px-4 font-mono text-slate-500">{cleanDomain(a.url)}</td>
+                              <td className="py-2.5 px-4 font-medium text-slate-900 max-w-xs truncate">{a.english_title || a.original_title}</td>
+                              <td className="py-2.5 px-4">
+                                <span className={`px-2 py-0.5 rounded-full text-[10px] font-semibold border ${URGENCY_BADGE[a.urgency] || URGENCY_BADGE.LOW}`}>
+                                  {a.urgency}
+                                </span>
+                              </td>
+                              <td className="py-2.5 px-4 text-slate-600">{a.location || "India"}</td>
+                              <td className="py-2.5 px-4 text-slate-500 whitespace-nowrap">{fmtTime(a.created_at)}</td>
+                            </tr>
+                          ))
+                        )}
+                      </tbody>
+                    </table>
+                  </div>
+                </div>
+              )}
+
+              {dbSubTab === "runs" && (
+                <div className="rounded-3xl border border-blue-100 bg-white/95 shadow-sm overflow-hidden">
+                  <div className="overflow-x-auto">
+                    <table className="w-full text-xs text-left">
+                      <thead className="bg-blue-50/70 text-slate-600 border-b border-blue-100">
+                        <tr>
+                          <th className="py-3 px-4 font-semibold">ID</th>
+                          <th className="py-3 px-4 font-semibold">Trigger</th>
+                          <th className="py-3 px-4 font-semibold">Checked</th>
+                          <th className="py-3 px-4 font-semibold">New</th>
+                          <th className="py-3 px-4 font-semibold">Updated</th>
+                          <th className="py-3 px-4 font-semibold">Skipped</th>
+                          <th className="py-3 px-4 font-semibold">Duration</th>
+                          <th className="py-3 px-4 font-semibold">Time</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-slate-100">
+                        {runs.length === 0 ? (
+                          <tr><td colSpan={8} className="py-10 text-center text-slate-400">No rows in ingestion_runs table.</td></tr>
+                        ) : (
+                          runs.map((r) => (
+                            <tr key={r.id} className="hover:bg-blue-50/40">
+                              <td className="py-2.5 px-4 font-mono text-slate-400">#{r.id}</td>
+                              <td className="py-2.5 px-4 uppercase font-semibold text-blue-700">{r.trigger_source || "manual"}</td>
+                              <td className="py-2.5 px-4 font-mono">{r.fetched_count}</td>
+                              <td className="py-2.5 px-4 font-mono text-blue-600 font-semibold">+{r.new_count}</td>
+                              <td className="py-2.5 px-4 font-mono text-amber-600">{r.updated_count ?? 0}</td>
+                              <td className="py-2.5 px-4 font-mono text-slate-500">{r.skipped_count ?? 0}</td>
+                              <td className="py-2.5 px-4 font-mono text-slate-600">{r.duration_ms} ms</td>
+                              <td className="py-2.5 px-4 text-slate-500 whitespace-nowrap">{fmtTime(r.created_at)}</td>
+                            </tr>
+                          ))
+                        )}
+                      </tbody>
+                    </table>
+                  </div>
+                </div>
+              )}
+
+              {dbSubTab === "webhooks" && (
+                <div className="rounded-3xl border border-blue-100 bg-white/95 shadow-sm overflow-hidden">
+                  <div className="overflow-x-auto">
+                    <table className="w-full text-xs text-left">
+                      <thead className="bg-blue-50/70 text-slate-600 border-b border-blue-100">
+                        <tr>
+                          <th className="py-3 px-4 font-semibold">Event</th>
+                          <th className="py-3 px-4 font-semibold">Article</th>
+                          <th className="py-3 px-4 font-semibold">Status</th>
+                          <th className="py-3 px-4 font-semibold">HMAC Signature</th>
+                          <th className="py-3 px-4 font-semibold">Time</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-slate-100">
+                        {webhookLogs.length === 0 ? (
+                          <tr><td colSpan={5} className="py-10 text-center text-slate-400">No webhook logs yet.</td></tr>
+                        ) : (
+                          webhookLogs.map((w) => (
+                            <tr key={w.id} className="hover:bg-blue-50/40">
+                              <td className="py-2.5 px-4 font-mono text-slate-700">{w.event_type}</td>
+                              <td className="py-2.5 px-4 text-slate-800 max-w-xs truncate">{w.article_title}</td>
+                              <td className="py-2.5 px-4">
+                                <span className={`px-2 py-0.5 rounded-full text-[10px] font-semibold ${w.delivery_status === "DELIVERED" ? "bg-emerald-50 text-emerald-700" : w.delivery_status === "SIMULATED" ? "bg-blue-50 text-blue-700" : "bg-rose-50 text-rose-700"}`}>
+                                  {w.delivery_status}
+                                </span>
+                              </td>
+                              <td className="py-2.5 px-4 font-mono text-[10px] text-slate-500">{w.signature}</td>
+                              <td className="py-2.5 px-4 text-slate-500 whitespace-nowrap">{fmtTime(w.created_at)}</td>
+                            </tr>
+                          ))
+                        )}
+                      </tbody>
+                    </table>
+                  </div>
+                </div>
+              )}
+            </div>
           )}
 
-          {/* TAB 3: SOURCES (EXACT FEEDS & DOMAINS) */}
+          {/* 3. ALERTS */}
+          {view === "alerts" && (
+            <div className="space-y-4">
+              <div className="flex justify-end">
+                <button
+                  onClick={handleTestWebhook}
+                  disabled={webhookBusy}
+                  className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold cursor-pointer disabled:opacity-60 shadow-sm"
+                >
+                  <Send className="w-3.5 h-3.5" />
+                  {webhookBusy ? "Sending..." : "Test Alert Webhook"}
+                </button>
+              </div>
+              {alerts.length === 0 ? (
+                <div className="rounded-3xl border border-dashed border-blue-200 bg-white/80 p-12 text-center text-xs text-slate-500">
+                  No HIGH or CRITICAL alerts right now.
+                </div>
+              ) : (
+                alerts.map((a) => (
+                  <div key={a.id} className={`rounded-3xl border bg-white/95 p-5 shadow-sm space-y-2.5 ${a.urgency === "CRITICAL" ? "border-rose-200" : "border-amber-200"}`}>
+                    <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <span className={`px-2 py-0.5 rounded-full text-[10px] font-bold border ${URGENCY_BADGE[a.urgency]}`}>{a.urgency}</span>
+                        <span className="font-medium text-slate-700">{a.department}</span>
+                        <span className="text-slate-400">• {a.location || "India"}</span>
+                        <span className="px-2 py-0.5 rounded-full text-[10px] bg-slate-100 text-slate-600">{a.alert_status}</span>
+                      </div>
+                      <div className="flex gap-2">
+                        <button onClick={() => handleAlertStatus(a.id, "ACKNOWLEDGED")} className="px-3 py-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-[11px] font-semibold cursor-pointer">Acknowledge</button>
+                        <button onClick={() => handleAlertStatus(a.id, "ESCALATED")} className="px-3 py-1.5 rounded-xl bg-rose-600 hover:bg-rose-700 text-white text-[11px] font-semibold cursor-pointer">Escalate</button>
+                      </div>
+                    </div>
+                    <h3 className="text-sm font-semibold text-slate-900">{a.english_title || a.original_title}</h3>
+                    <p className="text-xs text-slate-600">{a.summary}</p>
+                    {a.alert_reason && <p className="text-xs text-amber-800 bg-amber-50 border border-amber-200 rounded-xl px-3 py-2">{a.alert_reason}</p>}
+                  </div>
+                ))
+              )}
+            </div>
+          )}
+
+          {/* 4. SOURCES */}
           {view === "sources" && (
             <div className="space-y-5">
-              <div className="rounded-3xl border border-white/[0.08] bg-[#0d1424] overflow-hidden">
-                <div className="px-5 py-4 border-b border-white/[0.07] flex flex-wrap items-center justify-between gap-2">
-                  <div>
-                    <h2 className="text-sm font-semibold text-white flex items-center gap-2">
-                      <Layers className="w-4 h-4 text-sky-400" />
-                      Active Monitored Sources ({sourcesData?.feeds.length || 8} feeds)
-                    </h2>
-                    <p className="text-xs text-slate-400 mt-0.5">
-                      Every exact RSS query &amp; YouTube channel fetched by cron and Fetch Live Now.
-                    </p>
-                  </div>
-                  <span className="text-[11px] font-mono text-emerald-300 bg-emerald-500/10 border border-emerald-500/25 px-2.5 py-1 rounded-full">
-                    Max 12 items checked / run
-                  </span>
+              <div className="rounded-3xl border border-blue-100 bg-white/95 shadow-sm overflow-hidden">
+                <div className="px-5 py-4 border-b border-blue-100">
+                  <h2 className="text-sm font-semibold text-slate-900">Active Sources ({sourcesData?.feeds.length || 8})</h2>
                 </div>
                 <div className="overflow-x-auto">
                   <table className="w-full text-xs text-left">
-                    <thead className="bg-white/[0.02] text-slate-400 border-b border-white/[0.07]">
+                    <thead className="bg-blue-50/70 text-slate-600 border-b border-blue-100">
                       <tr>
-                        <th className="py-3 px-4">Source Name</th>
-                        <th className="py-3 px-4">Type</th>
-                        <th className="py-3 px-4">Lang</th>
-                        <th className="py-3 px-4">Domain</th>
-                        <th className="py-3 px-4">Query / Feed</th>
-                        <th className="py-3 px-4">Limit / Run</th>
-                        <th className="py-3 px-4">Saved</th>
-                        <th className="py-3 px-4">Link</th>
+                        <th className="py-3 px-4 font-semibold">Source</th>
+                        <th className="py-3 px-4 font-semibold">Type</th>
+                        <th className="py-3 px-4 font-semibold">Lang</th>
+                        <th className="py-3 px-4 font-semibold">Domain</th>
+                        <th className="py-3 px-4 font-semibold">Saved</th>
+                        <th className="py-3 px-4 font-semibold">Open</th>
                       </tr>
                     </thead>
-                    <tbody className="divide-y divide-white/[0.05]">
+                    <tbody className="divide-y divide-slate-100">
                       {(sourcesData?.feeds || []).map((f) => (
-                        <tr key={f.id} className="hover:bg-white/[0.02]">
-                          <td className="py-3 px-4 font-medium text-white">{f.name}</td>
-                          <td className="py-3 px-4">
-                            <span
-                              className={`px-2 py-0.5 rounded-full text-[10px] font-semibold ${
-                                f.source_type === "YOUTUBE"
-                                  ? "bg-rose-500/20 text-rose-200"
-                                  : "bg-sky-500/20 text-sky-200"
-                              }`}
-                            >
-                              {SOURCE_TYPE_LABEL[f.source_type] || f.source_type}
-                            </span>
-                          </td>
-                          <td className="py-3 px-4 uppercase font-mono text-slate-300">{f.language}</td>
-                          <td className="py-3 px-4 font-mono text-slate-400">{f.domain}</td>
-                          <td className="py-3 px-4 text-slate-300 max-w-[220px] truncate">{f.query}</td>
-                          <td className="py-3 px-4 text-slate-400">{f.limit_per_run}</td>
-                          <td className="py-3 px-4 font-mono text-emerald-300">{f.saved_count}</td>
-                          <td className="py-3 px-4">
-                            <a href={f.url} target="_blank" rel="noreferrer" className="text-sky-400 hover:text-sky-300">
-                              <ExternalLink className="w-3.5 h-3.5" />
-                            </a>
-                          </td>
+                        <tr key={f.id} className="hover:bg-blue-50/40">
+                          <td className="py-3 px-4 font-medium text-slate-900">{f.name}</td>
+                          <td className="py-3 px-4">{SOURCE_TYPE_LABEL[f.source_type]}</td>
+                          <td className="py-3 px-4 uppercase font-mono text-blue-700">{f.language}</td>
+                          <td className="py-3 px-4 font-mono text-slate-500">{f.domain}</td>
+                          <td className="py-3 px-4 font-mono text-emerald-700 font-semibold">{f.saved_count}</td>
+                          <td className="py-3 px-4"><a href={f.url} target="_blank" rel="noreferrer" className="text-blue-600 hover:text-blue-800"><ExternalLink className="w-3.5 h-3.5" /></a></td>
                         </tr>
                       ))}
                     </tbody>
@@ -1273,286 +1127,123 @@ export default function HomePage() {
               </div>
 
               <div className="grid grid-cols-1 md:grid-cols-2 gap-5">
-                <BarBreakdown
-                  title="Saved Publisher Domains"
-                  data={Object.fromEntries((sourcesData?.domains || []).map((d) => [d.domain, d.count]))}
-                  colorClass="bg-indigo-500"
-                />
-                <BarBreakdown
-                  title="Saved Outlets / Channels"
-                  data={Object.fromEntries((sourcesData?.publishers || []).map((p) => [p.source, p.count]))}
-                  colorClass="bg-teal-500"
-                />
+                <BarCard title="Saved Domains" data={Object.fromEntries((sourcesData?.domains || []).map((d) => [d.domain, d.count]))} barColor="bg-blue-600" />
+                <BarCard title="Saved Outlets" data={Object.fromEntries((sourcesData?.publishers || []).map((p) => [p.source, p.count]))} barColor="bg-sky-500" />
               </div>
             </div>
           )}
 
-          {/* TAB 4: ANALYTICS (4 CLEAR EXECUTIVE ROWS) */}
+          {/* 5. ANALYTICS */}
           {view === "analytics" && (
             <div className="space-y-5">
-              {/* Row 1: 4 Hero KPIs */}
               <div className="grid grid-cols-2 lg:grid-cols-4 gap-4">
-                <div className="rounded-3xl border border-white/[0.08] bg-[#0d1424] p-5">
-                  <Newspaper className="w-5 h-5 text-sky-400 mb-3" />
-                  <p className="text-2xl font-bold font-mono text-white">
-                    {stats?.total_articles ?? 0}
-                    <span className="text-xs font-normal text-slate-500"> / {storage?.articles_cap ?? 200}</span>
-                  </p>
-                  <p className="text-xs text-slate-400 mt-1">Active Stories (14d cap)</p>
+                <div className="rounded-3xl border border-blue-100 bg-white/90 p-5 shadow-sm">
+                  <Newspaper className="w-5 h-5 text-blue-600 mb-2.5" />
+                  <p className="text-2xl font-bold font-mono text-slate-900">{stats?.total_articles ?? 0}<span className="text-xs font-normal text-slate-400"> / {storage?.articles_cap ?? 200}</span></p>
+                  <p className="text-xs text-slate-500 mt-1">Stored Articles</p>
                 </div>
-                <div className="rounded-3xl border border-white/[0.08] bg-[#0d1424] p-5">
-                  <AlertTriangle className="w-5 h-5 text-rose-400 mb-3" />
-                  <p className="text-2xl font-bold font-mono text-white">{stats?.open_alerts ?? 0}</p>
-                  <p className="text-xs text-slate-400 mt-1">Open Urgent Alerts</p>
+                <div className="rounded-3xl border border-blue-100 bg-white/90 p-5 shadow-sm">
+                  <AlertTriangle className="w-5 h-5 text-rose-500 mb-2.5" />
+                  <p className="text-2xl font-bold font-mono text-slate-900">{stats?.open_alerts ?? 0}</p>
+                  <p className="text-xs text-slate-500 mt-1">Open Alerts</p>
                 </div>
-                <div className="rounded-3xl border border-white/[0.08] bg-[#0d1424] p-5">
-                  <ShieldCheck className="w-5 h-5 text-emerald-400 mb-3" />
-                  <p className="text-2xl font-bold font-mono text-emerald-300">
-                    {stats?.duplicate_rate_pct ?? 0}%
-                  </p>
-                  <p className="text-xs text-slate-400 mt-1">Duplicates Skipped (Quota Saved)</p>
+                <div className="rounded-3xl border border-blue-100 bg-white/90 p-5 shadow-sm">
+                  <ShieldCheck className="w-5 h-5 text-emerald-600 mb-2.5" />
+                  <p className="text-2xl font-bold font-mono text-emerald-600">{stats?.duplicate_rate_pct ?? 0}%</p>
+                  <p className="text-xs text-slate-500 mt-1">Dupes Skipped</p>
                 </div>
-                <div className="rounded-3xl border border-white/[0.08] bg-[#0d1424] p-5">
-                  <Database className="w-5 h-5 text-indigo-400 mb-3" />
-                  <p className="text-2xl font-bold capitalize text-white">{stats?.db_mode || "auto"}</p>
-                  <p className="text-xs text-slate-400 mt-1">
-                    {stats?.last_run ? `Last run: ${stats.last_run.duration_ms} ms` : "No runs yet"}
-                  </p>
+                <div className="rounded-3xl border border-blue-100 bg-white/90 p-5 shadow-sm">
+                  <Database className="w-5 h-5 text-sky-600 mb-2.5" />
+                  <p className="text-2xl font-bold capitalize text-slate-900">{stats?.db_mode || "auto"}</p>
+                  <p className="text-xs text-slate-500 mt-1">{stats?.last_run ? `${stats.last_run.duration_ms} ms last run` : "No runs yet"}</p>
                 </div>
               </div>
 
-              {/* Row 2: Ingestion Efficiency Over Time */}
-              <RunHistoryChart runs={stats?.recent_runs || []} />
+              <RunEfficiencyChart runs={stats?.recent_runs || []} />
 
-              {/* Row 3: Where News Comes From */}
               <div className="grid grid-cols-1 md:grid-cols-3 gap-5">
-                <BarBreakdown
-                  title="Top Domains"
-                  data={stats?.by_domain || {}}
-                  colorClass="bg-indigo-500"
-                />
-                <BarBreakdown
-                  title="By Source Type"
-                  data={stats?.by_source_type || {}}
-                  colorClass="bg-rose-500"
-                  labelMap={SOURCE_TYPE_LABEL}
-                />
-                <BarBreakdown
-                  title="By Language"
-                  data={stats?.by_language || {}}
-                  colorClass="bg-sky-500"
-                  labelMap={LANG_LABEL}
-                />
+                <BarCard title="Top Domains" data={stats?.by_domain || {}} barColor="bg-blue-600" />
+                <BarCard title="Source Type" data={stats?.by_source_type || {}} barColor="bg-sky-500" labelMap={SOURCE_TYPE_LABEL} />
+                <BarCard title="Language" data={stats?.by_language || {}} barColor="bg-indigo-500" labelMap={LANG_LABEL} />
               </div>
 
-              {/* Row 4: What's Happening (Triage) */}
               <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-5">
                 <SentimentDonut data={stats?.by_sentiment || {}} />
-                <BarBreakdown
-                  title="By Urgency"
-                  data={stats?.by_urgency || {}}
-                  colorClass="bg-amber-500"
-                />
-                <BarBreakdown
-                  title="By Department"
-                  data={stats?.by_department || {}}
-                  colorClass="bg-emerald-500"
-                />
-                <BarBreakdown
-                  title="By Location"
-                  data={stats?.by_location || {}}
-                  colorClass="bg-teal-500"
-                />
-              </div>
-            </div>
-          )}
-
-          {/* TAB 5: AUTOMATION (RETENTION + CRON + EXPANDABLE LOGS + WEBHOOKS) */}
-          {view === "runs" && (
-            <div className="space-y-5">
-              <StorageMeter storage={storage} />
-
-              <div className="rounded-3xl border border-sky-400/25 bg-[#0d1424] p-5 space-y-4">
-                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-                  <div className="space-y-1">
-                    <h2 className="text-sm font-semibold text-white flex items-center gap-2">
-                      <Sparkles className="w-4 h-4 text-sky-400" />
-                      External Cron Setup (`cron-job.org` — Every 6 Hours)
-                    </h2>
-                    <p className="text-xs text-slate-400">
-                      Method: <strong className="text-white">POST</strong> • Minimal load: 2 news + 1 YouTube per language • Auto-prunes older rows &amp; 90s DB lock prevents clashes.
-                    </p>
-                  </div>
-                  <div className="flex items-center gap-2 shrink-0">
-                    <button
-                      onClick={handleTestWebhook}
-                      disabled={webhookBusy}
-                      className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-semibold cursor-pointer disabled:opacity-60"
-                    >
-                      <Send className="w-3.5 h-3.5" />
-                      {webhookBusy ? "Sending..." : "Test Webhook"}
-                    </button>
-                    <button
-                      onClick={handleFetchLiveNow}
-                      disabled={progress.running}
-                      className="px-3.5 py-2 rounded-xl bg-sky-500 hover:bg-sky-400 text-white text-xs font-semibold cursor-pointer disabled:opacity-60"
-                    >
-                      {progress.running ? "Fetching..." : "Fetch Live Now"}
-                    </button>
-                  </div>
-                </div>
-                <div className="flex items-center gap-2 rounded-xl bg-black/35 border border-white/[0.08] px-3 py-2">
-                  <code className="text-[11px] text-sky-300 truncate flex-1">{CRON_ENDPOINT}</code>
-                  <button
-                    onClick={copyCronUrl}
-                    className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-white/[0.06] hover:bg-white/[0.12] text-[11px] text-slate-200 cursor-pointer shrink-0"
-                  >
-                    {copiedCron ? <Check className="w-3 h-3 text-emerald-400" /> : <Copy className="w-3 h-3" />}
-                    {copiedCron ? "Copied" : "Copy URL"}
-                  </button>
-                </div>
-              </div>
-
-              {/* Expandable Ingestion Run History */}
-              <div className="rounded-3xl border border-white/[0.08] bg-[#0d1424] overflow-hidden">
-                <div className="px-5 py-4 border-b border-white/[0.07] flex items-center justify-between">
-                  <h3 className="text-sm font-semibold text-white flex items-center gap-2">
-                    <Activity className="w-4 h-4 text-emerald-400" />
-                    Cron &amp; Manual Run History ({runs.length} / {storage?.runs_cap ?? 30})
-                  </h3>
-                  <span className="text-[11px] text-slate-500">Click any row to see exact stories</span>
-                </div>
-                {runs.length === 0 ? (
-                  <p className="p-8 text-center text-xs text-slate-500">No ingestion runs recorded yet.</p>
-                ) : (
-                  <div className="divide-y divide-white/[0.05]">
-                    {runs.map((r) => {
-                      const open = expandedRunId === r.id;
-                      const details = r.details || [];
-                      return (
-                        <div key={r.id}>
-                          <button
-                            type="button"
-                            onClick={() => setExpandedRunId(open ? null : r.id)}
-                            className="w-full px-5 py-3 flex flex-wrap items-center justify-between gap-3 text-xs hover:bg-white/[0.03] cursor-pointer text-left"
-                          >
-                            <div className="flex items-center gap-3">
-                              <span className="font-mono text-slate-400">#{r.id}</span>
-                              <span
-                                className={`px-2 py-0.5 rounded-full text-[10px] font-semibold uppercase ${
-                                  r.trigger_source === "cron"
-                                    ? "bg-indigo-500/20 text-indigo-300"
-                                    : "bg-sky-500/20 text-sky-300"
-                                }`}
-                              >
-                                {r.trigger_source || "manual"}
-                              </span>
-                              <span className="text-slate-300 font-mono">
-                                Checked {r.fetched_count}
-                              </span>
-                              <span className="text-sky-300 font-mono">+{r.new_count} new</span>
-                              <span className="text-amber-300 font-mono">↻{r.updated_count ?? 0}</span>
-                              <span className="text-slate-500 font-mono">↷{r.skipped_count ?? 0}</span>
-                            </div>
-                            <div className="flex items-center gap-3 text-slate-400 font-mono">
-                              <span>{r.duration_ms} ms</span>
-                              {open ? <ChevronUp className="w-4 h-4" /> : <ChevronDown className="w-4 h-4" />}
-                            </div>
-                          </button>
-                          {open && (
-                            <div className="px-5 pb-4 pt-1 bg-black/20 space-y-1.5">
-                              {details.length === 0 ? (
-                                <p className="text-[11px] text-slate-500 py-2">No story-level details recorded for this run.</p>
-                              ) : (
-                                details.map((d, i) => (
-                                  <div key={i} className="flex items-center justify-between gap-2 text-[11px]">
-                                    <span className="truncate text-slate-300">
-                                      <span className="font-mono text-slate-500 mr-1.5">
-                                        [{(d.language || "").toUpperCase()} • {d.domain || "web"}]
-                                      </span>
-                                      {d.title}
-                                    </span>
-                                    <span
-                                      className={`shrink-0 px-2 py-0.5 rounded-full text-[9px] font-bold ${
-                                        d.action === "UPDATED"
-                                          ? "bg-amber-500/20 text-amber-300"
-                                          : d.action === "SKIPPED"
-                                          ? "bg-slate-600/30 text-slate-300"
-                                          : "bg-sky-500/20 text-sky-300"
-                                      }`}
-                                    >
-                                      {d.action}
-                                    </span>
-                                  </div>
-                                ))
-                              )}
-                            </div>
-                          )}
-                        </div>
-                      );
-                    })}
-                  </div>
-                )}
-              </div>
-
-              {/* HMAC-SHA256 Alert Webhook Delivery Logs */}
-              <div className="rounded-3xl border border-white/[0.08] bg-[#0d1424] overflow-hidden">
-                <div className="px-5 py-4 border-b border-white/[0.07] flex items-center justify-between gap-2">
-                  <h3 className="text-sm font-semibold text-white flex items-center gap-2">
-                    <Send className="w-4 h-4 text-emerald-400" />
-                    Alert Webhook Logs ({webhookLogs.length} / {storage?.webhooks_cap ?? 30})
-                  </h3>
-                  <span className="text-[10px] font-mono text-slate-400">HMAC-SHA256 Signed</span>
-                </div>
-                {webhookLogs.length === 0 ? (
-                  <p className="p-6 text-center text-xs text-slate-500">
-                    No webhook dispatches yet. Click <strong>Test Webhook</strong> to preview a signed payload.
-                  </p>
-                ) : (
-                  <div className="overflow-x-auto">
-                    <table className="w-full text-xs text-left">
-                      <thead className="bg-white/[0.02] text-slate-400 border-b border-white/[0.07]">
-                        <tr>
-                          <th className="py-2.5 px-4">Event</th>
-                          <th className="py-2.5 px-4">Article</th>
-                          <th className="py-2.5 px-4">Status</th>
-                          <th className="py-2.5 px-4">Signature</th>
-                        </tr>
-                      </thead>
-                      <tbody className="divide-y divide-white/[0.05]">
-                        {webhookLogs.map((w) => (
-                          <tr key={w.id}>
-                            <td className="py-2.5 px-4 font-mono text-[11px] text-slate-300">{w.event_type}</td>
-                            <td className="py-2.5 px-4 text-slate-200 max-w-xs truncate">{w.article_title}</td>
-                            <td className="py-2.5 px-4">
-                              <span
-                                className={`px-2 py-0.5 rounded-full text-[10px] font-semibold ${
-                                  w.delivery_status === "DELIVERED"
-                                    ? "bg-emerald-500/20 text-emerald-300"
-                                    : w.delivery_status === "SIMULATED"
-                                    ? "bg-sky-500/20 text-sky-300"
-                                    : "bg-rose-500/20 text-rose-300"
-                                }`}
-                              >
-                                {w.delivery_status}
-                                {w.http_status ? ` (${w.http_status})` : ""}
-                              </span>
-                            </td>
-                            <td className="py-2.5 px-4 font-mono text-[10px] text-slate-500">{w.signature}</td>
-                          </tr>
-                        ))}
-                      </tbody>
-                    </table>
-                  </div>
-                )}
+                <BarCard title="Urgency" data={stats?.by_urgency || {}} barColor="bg-amber-500" />
+                <BarCard title="Department" data={stats?.by_department || {}} barColor="bg-emerald-500" />
+                <BarCard title="Location" data={stats?.by_location || {}} barColor="bg-teal-500" />
               </div>
             </div>
           )}
         </main>
       </div>
 
+      {/* Clean Record Inspector Drawer */}
+      {selectedArticle && (
+        <div className="fixed inset-0 z-50 bg-slate-900/35 backdrop-blur-xs flex justify-end" onClick={() => setSelectedArticle(null)}>
+          <div
+            className="w-full max-w-md bg-white h-full shadow-2xl border-l border-blue-100 p-6 overflow-y-auto space-y-5"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-start justify-between gap-3">
+              <div>
+                <p className="text-[11px] font-mono text-blue-600">Record #{selectedArticle.id}</p>
+                <h2 className="text-base font-bold text-slate-900 mt-1">{selectedArticle.english_title || selectedArticle.original_title}</h2>
+              </div>
+              <button onClick={() => setSelectedArticle(null)} className="p-1.5 rounded-lg hover:bg-slate-100 text-slate-500 cursor-pointer"><X className="w-4 h-4" /></button>
+            </div>
+
+            <div className="flex flex-wrap gap-1.5 text-[11px] font-semibold">
+              <span className="px-2.5 py-0.5 rounded-full bg-blue-50 text-blue-700 border border-blue-200">{LANG_LABEL[selectedArticle.language] || selectedArticle.language}</span>
+              <span className={`px-2.5 py-0.5 rounded-full border ${URGENCY_BADGE[selectedArticle.urgency]}`}>{selectedArticle.urgency}</span>
+              <span className={`px-2.5 py-0.5 rounded-full border ${SENTIMENT_BADGE[selectedArticle.sentiment]}`}>{selectedArticle.sentiment}</span>
+              <span className="px-2.5 py-0.5 rounded-full bg-teal-50 text-teal-700 border border-teal-200">{selectedArticle.location || "India"}</span>
+            </div>
+
+            <div className="space-y-1.5">
+              <p className="text-[11px] font-semibold uppercase tracking-wide text-slate-400">Summary</p>
+              <p className="text-xs text-slate-700 leading-relaxed">{selectedArticle.summary}</p>
+            </div>
+
+            {selectedArticle.language !== "en" && (
+              <div className="space-y-1.5">
+                <p className="text-[11px] font-semibold uppercase tracking-wide text-slate-400">Original Headline</p>
+                <p className="text-xs text-slate-600">{selectedArticle.original_title}</p>
+              </div>
+            )}
+
+            {selectedArticle.transcript_text && (
+              <div className="space-y-1.5">
+                <p className="text-[11px] font-semibold uppercase tracking-wide text-slate-400">Transcript</p>
+                <div className="rounded-2xl bg-blue-50/60 border border-blue-100 p-3 text-xs text-slate-700 leading-relaxed max-h-56 overflow-y-auto">
+                  {selectedArticle.transcript_text}
+                </div>
+              </div>
+            )}
+
+            <div className="rounded-2xl bg-slate-50 border border-slate-200 p-3.5 text-[11px] space-y-1.5 font-mono text-slate-600">
+              <div><strong>source:</strong> {selectedArticle.source}</div>
+              <div><strong>domain:</strong> {cleanDomain(selectedArticle.url)}</div>
+              <div><strong>department:</strong> {selectedArticle.department}</div>
+              <div><strong>transcript_status:</strong> {selectedArticle.transcript_status || "NONE"}</div>
+              <div><strong>entities:</strong> {selectedArticle.entities || "—"}</div>
+              <div><strong>saved_at:</strong> {fmtTime(selectedArticle.created_at)}</div>
+            </div>
+
+            <a
+              href={selectedArticle.url}
+              target="_blank"
+              rel="noreferrer"
+              className="w-full inline-flex items-center justify-center gap-2 py-2.5 rounded-xl bg-blue-600 hover:bg-blue-700 text-white text-xs font-semibold"
+            >
+              Open Original Source <ExternalLink className="w-3.5 h-3.5" />
+            </a>
+          </div>
+        </div>
+      )}
+
       {/* Mobile Bottom Nav */}
-      <nav className="lg:hidden fixed bottom-0 inset-x-0 z-30 border-t border-white/[0.08] bg-[#0a0f1c]/95 backdrop-blur-xl px-1.5 py-1.5">
+      <nav className="lg:hidden fixed bottom-0 inset-x-0 z-30 border-t border-blue-100 bg-white/95 backdrop-blur-md px-1.5 py-1.5">
         <div className="grid grid-cols-5 gap-1">
           {navItems.map((item) => {
             const Icon = item.icon;
@@ -1562,14 +1253,12 @@ export default function HomePage() {
                 key={item.id}
                 onClick={() => setView(item.id)}
                 className={`relative flex flex-col items-center py-1.5 rounded-xl text-[10px] font-medium cursor-pointer ${
-                  active ? "text-sky-300 bg-sky-500/15" : "text-slate-400"
+                  active ? "text-blue-700 bg-blue-50" : "text-slate-500"
                 }`}
               >
                 <Icon className="w-4 h-4" />
                 <span>{item.label.split(" ")[0]}</span>
-                {item.badge ? (
-                  <span className="absolute top-1 right-2.5 w-2 h-2 rounded-full bg-rose-500" />
-                ) : null}
+                {item.badge ? <span className="absolute top-1 right-2.5 w-2 h-2 rounded-full bg-rose-500" /> : null}
               </button>
             );
           })}

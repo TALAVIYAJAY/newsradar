@@ -1,11 +1,50 @@
 @import "tailwindcss";
 
 :root {
-  color-scheme: dark;
+  color-scheme: light;
 }
 
 html,
 body {
-  background-color: #070b14;
-  color: #e2e8f0;
+  background-color: #f4f8ff;
+  color: #0f172a;
+}
+
+@keyframes floatSlow {
+  0%, 100% {
+    transform: translate3d(0, 0, 0) rotate(0deg);
+  }
+  50% {
+    transform: translate3d(22px, -28px, 0) rotate(8deg);
+  }
+}
+
+@keyframes floatReverse {
+  0%, 100% {
+    transform: translate3d(0, 0, 0) rotate(0deg);
+  }
+  50% {
+    transform: translate3d(-20px, 24px, 0) rotate(-10deg);
+  }
+}
+
+@keyframes floatPulse {
+  0%, 100% {
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+  50% {
+    transform: translate3d(14px, 18px, 0) scale(1.06);
+  }
+}
+
+.nr-float-a {
+  animation: floatSlow 18s ease-in-out infinite;
+}
+
+.nr-float-b {
+  animation: floatReverse 22s ease-in-out infinite;
+}
+
+.nr-float-c {
+  animation: floatPulse 15s ease-in-out infinite;
 }
