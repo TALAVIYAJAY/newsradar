@@ -94,6 +94,13 @@ class TranscriptIngestRequest(BaseModel):
     url: Optional[str] = Field(default=None, max_length=500)
 
 
+class WorkerStreamRequest(BaseModel):
+    stream_url: str = Field(..., min_length=8, max_length=500)
+    language: str = Field(default="en", pattern=r"^(en|hi|ta|pa)$")
+    title: str = Field(default="Live Broadcast Clip", min_length=2, max_length=200)
+    duration_sec: int = Field(default=25, ge=10, le=60)
+
+
 class TestWebhookRequest(BaseModel):
     target_url: Optional[str] = Field(default=None, max_length=400)
 
@@ -238,6 +245,94 @@ def youtube_analyze(payload: AnalyzeYouTubeRequest):
         return analyze_single_youtube_url(url=payload.url, language=payload.language)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
+
+
+@app.post("/api/py/worker/stream")
+def proxy_worker_stream(payload: WorkerStreamRequest):
+    """
+    Calls the free Hugging Face Spaces ffmpeg + TinyASR worker directly from Vercel
+    so users never have to leave newsradar-beta.vercel.app for live stream transcription.
+    """
+    import httpx
+
+    base = os.getenv(
+        "HF_WORKER_URL",
+        "https://streak7744-newsradar-worker.hf.space",
+    ).rstrip("/")
+    headers = {"Content-Type": "application/json"}
+    hf_token = os.getenv("HF_TOKEN")
+    if hf_token:
+        headers["X-HF-Authorization"] = f"Bearer {hf_token}"
+
+    try:
+        with httpx.Client(timeout=120.0) as client:
+            start_resp = client.post(
+                f"{base}/gradio_api/call/v2/transcribe_stream",
+                headers=headers,
+                json={
+                    "stream_url": payload.stream_url.strip(),
+                    "language": payload.language,
+                    "title": payload.title.strip(),
+                    "duration_sec": payload.duration_sec,
+                },
+            )
+            if start_resp.status_code >= 400:
+                raise HTTPException(
+                    status_code=502,
+                    detail=f"Worker start failed ({start_resp.status_code}): {start_resp.text[:220]}",
+                )
+            event_id = (start_resp.json() or {}).get("event_id")
+            if not event_id:
+                raise HTTPException(status_code=502, detail="Worker did not return an event_id.")
+
+            event_name = ""
+            final_data = None
+            with client.stream(
+                "GET",
+                f"{base}/gradio_api/call/transcribe_stream/{event_id}",
+                headers=headers,
+                timeout=120.0,
+            ) as sse:
+                for line in sse.iter_lines():
+                    if not line:
+                        continue
+                    if line.startswith("event:"):
+                        event_name = line.split(":", 1)[1].strip()
+                    elif line.startswith("data:"):
+                        raw = line.split(":", 1)[1].strip()
+                        if event_name == "error":
+                            raise HTTPException(status_code=502, detail=f"TinyASR worker error: {raw[:240]}")
+                        if event_name == "complete":
+                            final_data = json.loads(raw)
+                            break
+
+        if not final_data or not isinstance(final_data, list):
+            raise HTTPException(status_code=502, detail="Worker finished without returning transcript data.")
+
+        transcript_text = str(final_data[0] or "")
+        saved_meta = {}
+        if len(final_data) > 1 and final_data[1]:
+            try:
+                saved_meta = json.loads(final_data[1]) if isinstance(final_data[1], str) else final_data[1]
+            except Exception:
+                saved_meta = {}
+
+        if not saved_meta and ("error" in transcript_text.lower() or "no speech" in transcript_text.lower()):
+            raise HTTPException(status_code=502, detail=transcript_text[:280])
+
+        return {
+            "status": "OK",
+            "worker": base,
+            "transcript": transcript_text[:2000],
+            "saved": saved_meta,
+        }
+    except HTTPException:
+        raise
+    except Exception as exc:
+        raise HTTPException(
+            status_code=502,
+            detail=f"Worker connection error: {type(exc).__name__}: {str(exc)[:220]}",
+        )
 
 
 @app.post("/api/py/ingest/transcript")

@@ -411,9 +411,15 @@ export default function HomePage() {
   const [search, setSearch] = useState("");
   const [selectedArticle, setSelectedArticle] = useState<Article | null>(null);
 
+  const [inputMode, setInputMode] = useState<"youtube" | "stream">("youtube");
   const [ytUrl, setYtUrl] = useState("");
   const [ytLang, setYtLang] = useState("en");
   const [ytBusy, setYtBusy] = useState(false);
+  const [streamUrl, setStreamUrl] = useState("");
+  const [streamTitle, setStreamTitle] = useState("Live Broadcast Clip");
+  const [streamLang, setStreamLang] = useState("en");
+  const [streamDur, setStreamDur] = useState(25);
+  const [streamBusy, setStreamBusy] = useState(false);
   const [webhookBusy, setWebhookBusy] = useState(false);
   const [loading, setLoading] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
@@ -568,6 +574,38 @@ export default function HomePage() {
       await loadAll();
     } finally {
       setYtBusy(false);
+    }
+  };
+
+  const handleAnalyzeStream = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!streamUrl.trim() || streamBusy) return;
+    setStreamBusy(true);
+    try {
+      const res = await fetch("/api/py/worker/stream", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          stream_url: streamUrl.trim(),
+          language: streamLang,
+          title: streamTitle.trim() || "Live Broadcast Clip",
+          duration_sec: streamDur,
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        flash(data.detail || "Live stream transcription failed.");
+        return;
+      }
+      const savedTitle = data?.saved?.title || streamTitle;
+      flash(`Transcribed via TinyASR + ffmpeg & saved "${savedTitle}"!`);
+      setStreamUrl("");
+      setTriggerFilter("worker");
+      await loadAll();
+    } catch {
+      flash("Stream request timed out or failed. Try a shorter duration (15-25s).");
+    } finally {
+      setStreamBusy(false);
     }
   };
 
@@ -758,28 +796,89 @@ export default function HomePage() {
           {/* 1. STORIES (UNIFIED FEED + DB TABLE + ALERTS) */}
           {view === "stories" && (
             <>
-              <form onSubmit={handleAnalyzeYouTube} className="rounded-2xl border border-blue-100 bg-white/90 p-3 shadow-sm flex flex-col sm:flex-row items-stretch sm:items-center gap-2">
-                <div className="flex items-center gap-1.5 text-xs font-semibold text-blue-700 px-1.5 shrink-0">
-                  <Video className="w-4 h-4" />
-                  <span>YouTube</span>
+              <div className="rounded-2xl border border-blue-100 bg-white/90 p-3 shadow-sm space-y-2.5">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="inline-flex rounded-lg border border-blue-100 bg-blue-50/70 p-0.5">
+                    <button
+                      type="button"
+                      onClick={() => setInputMode("youtube")}
+                      className={`inline-flex items-center gap-1.5 px-3 py-1 rounded-md text-xs font-semibold cursor-pointer transition ${
+                        inputMode === "youtube" ? "bg-white text-blue-700 shadow-xs" : "text-slate-500"
+                      }`}
+                    >
+                      <Video className="w-3.5 h-3.5" /> YouTube URL
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setInputMode("stream")}
+                      className={`inline-flex items-center gap-1.5 px-3 py-1 rounded-md text-xs font-semibold cursor-pointer transition ${
+                        inputMode === "stream" ? "bg-white text-emerald-700 shadow-xs" : "text-slate-500"
+                      }`}
+                    >
+                      <Radio className="w-3.5 h-3.5" /> Live Stream (TinyASR)
+                    </button>
+                  </div>
+                  <a
+                    href="https://huggingface.co/spaces/STREAK7744/newsradar-worker"
+                    target="_blank"
+                    rel="noreferrer"
+                    className="inline-flex items-center gap-1 text-[11px] font-medium text-blue-600 hover:text-blue-800 px-1"
+                  >
+                    Upload Audio File <ExternalLink className="w-3 h-3" />
+                  </a>
                 </div>
-                <input
-                  value={ytUrl}
-                  onChange={(e) => setYtUrl(e.target.value)}
-                  placeholder="Paste any public YouTube video link to summarize..."
-                  className="flex-1 px-3 py-2 rounded-xl bg-slate-50 border border-slate-200 text-xs text-slate-900 placeholder-slate-400 focus:outline-none focus:border-blue-500 focus:bg-white"
-                />
-                <select value={ytLang} onChange={(e) => setYtLang(e.target.value)} className="px-2.5 py-2 rounded-xl bg-slate-50 border border-slate-200 text-xs text-slate-700 focus:outline-none focus:border-blue-500">
-                  <option value="en">EN</option>
-                  <option value="hi">HI</option>
-                  <option value="ta">TA</option>
-                  <option value="pa">PA</option>
-                </select>
-                <button type="submit" disabled={ytBusy || !ytUrl.trim()} className="inline-flex items-center justify-center gap-1.5 px-4 py-2 rounded-xl bg-blue-600 hover:bg-blue-700 text-white text-xs font-semibold cursor-pointer disabled:opacity-50 shrink-0">
-                  {ytBusy ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Sparkles className="w-3.5 h-3.5" />}
-                  {ytBusy ? "Analyzing..." : "Analyze"}
-                </button>
-              </form>
+
+                {inputMode === "youtube" ? (
+                  <form onSubmit={handleAnalyzeYouTube} className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2">
+                    <input
+                      value={ytUrl}
+                      onChange={(e) => setYtUrl(e.target.value)}
+                      placeholder="Paste any public YouTube video link (Gemini 3.1 Flash-Lite)..."
+                      className="flex-1 px-3 py-2 rounded-xl bg-slate-50 border border-slate-200 text-xs text-slate-900 placeholder-slate-400 focus:outline-none focus:border-blue-500 focus:bg-white"
+                    />
+                    <select value={ytLang} onChange={(e) => setYtLang(e.target.value)} className="px-2.5 py-2 rounded-xl bg-slate-50 border border-slate-200 text-xs text-slate-700 focus:outline-none focus:border-blue-500">
+                      <option value="en">EN</option>
+                      <option value="hi">HI</option>
+                      <option value="ta">TA</option>
+                      <option value="pa">PA</option>
+                    </select>
+                    <button type="submit" disabled={ytBusy || !ytUrl.trim()} className="inline-flex items-center justify-center gap-1.5 px-4 py-2 rounded-xl bg-blue-600 hover:bg-blue-700 text-white text-xs font-semibold cursor-pointer disabled:opacity-50 shrink-0">
+                      {ytBusy ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Sparkles className="w-3.5 h-3.5" />}
+                      {ytBusy ? "Analyzing..." : "Analyze"}
+                    </button>
+                  </form>
+                ) : (
+                  <form onSubmit={handleAnalyzeStream} className="grid grid-cols-1 sm:grid-cols-12 gap-2">
+                    <input
+                      value={streamUrl}
+                      onChange={(e) => setStreamUrl(e.target.value)}
+                      placeholder="Paste .m3u8 / RTMP / YouTube Live URL..."
+                      className="sm:col-span-5 px-3 py-2 rounded-xl bg-slate-50 border border-slate-200 text-xs text-slate-900 placeholder-slate-400 focus:outline-none focus:border-emerald-500 focus:bg-white"
+                    />
+                    <input
+                      value={streamTitle}
+                      onChange={(e) => setStreamTitle(e.target.value)}
+                      placeholder="Clip title"
+                      className="sm:col-span-2 px-3 py-2 rounded-xl bg-slate-50 border border-slate-200 text-xs text-slate-900 placeholder-slate-400 focus:outline-none focus:border-emerald-500 focus:bg-white"
+                    />
+                    <select value={streamLang} onChange={(e) => setStreamLang(e.target.value)} className="sm:col-span-1 px-2 py-2 rounded-xl bg-slate-50 border border-slate-200 text-xs text-slate-700 focus:outline-none focus:border-emerald-500">
+                      <option value="en">EN</option>
+                      <option value="hi">HI</option>
+                      <option value="ta">TA</option>
+                      <option value="pa">PA</option>
+                    </select>
+                    <select value={streamDur} onChange={(e) => setStreamDur(Number(e.target.value))} className="sm:col-span-1 px-2 py-2 rounded-xl bg-slate-50 border border-slate-200 text-xs text-slate-700 focus:outline-none focus:border-emerald-500">
+                      <option value={15}>15s</option>
+                      <option value={25}>25s</option>
+                      <option value={45}>45s</option>
+                    </select>
+                    <button type="submit" disabled={streamBusy || !streamUrl.trim()} className="sm:col-span-3 inline-flex items-center justify-center gap-1.5 px-3 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold cursor-pointer disabled:opacity-50">
+                      {streamBusy ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Radio className="w-3.5 h-3.5" />}
+                      {streamBusy ? "Capturing..." : "Capture & Transcribe"}
+                    </button>
+                  </form>
+                )}
+              </div>
 
               <div className="rounded-2xl border border-blue-100 bg-white/90 p-3.5 shadow-sm flex flex-col gap-3">
                 <div className="flex flex-wrap items-center justify-between gap-2">
