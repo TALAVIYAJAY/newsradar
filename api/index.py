@@ -1,7 +1,8 @@
+import json
 import os
 import sys
 from collections import Counter
-from typing import Optional
+from typing import Any, Dict, List, Optional
 
 _API_DIR = os.path.dirname(os.path.abspath(__file__))
 if _API_DIR not in sys.path:
@@ -19,11 +20,14 @@ from db import (
     fetch_all,
     get_db_mode,
     get_lock_status,
+    get_storage_counts,
     init_db,
     release_ingestion_lock,
 )
 from ingestor import (
     analyze_single_youtube_url,
+    extract_domain,
+    get_configured_sources,
     record_manual_run_summary,
     run_ingestion_cycle,
     run_single_language_step,
@@ -74,6 +78,7 @@ class FinalizeRunRequest(BaseModel):
     skipped_count: int = Field(default=0, ge=0)
     alert_count: int = Field(default=0, ge=0)
     duration_ms: int = Field(default=0, ge=0)
+    details: List[Dict[str, Any]] = Field(default_factory=list)
 
 
 class AnalyzeYouTubeRequest(BaseModel):
@@ -99,10 +104,10 @@ def health_check():
 
 @app.post("/api/py/ingest/run")
 def trigger_ingestion(
-    per_feed: int = Query(default=4, ge=1, le=10),
+    per_feed: int = Query(default=2, ge=1, le=10),
     source: str = Query(default="manual", pattern=r"^(cron|manual)$"),
 ):
-    """Atomic full ingestion cycle across EN/HI/TA/PA with DB lock & smart upsert."""
+    """Atomic full ingestion cycle across EN/HI/TA/PA with DB lock, minimal load & auto-pruning."""
     result = run_ingestion_cycle(per_feed=per_feed, trigger_source=source)
     if result.get("status") == "LOCKED":
         return JSONResponse(status_code=409, content=result)
@@ -122,15 +127,15 @@ def lock_acquire(source: str = Query(default="manual", pattern=r"^(cron|manual)$
 @app.post("/api/py/ingest/step")
 def ingest_language_step(
     language: str = Query(..., pattern=r"^(en|hi|ta|pa)$"),
-    per_feed: int = Query(default=4, ge=1, le=10),
+    per_feed: int = Query(default=2, ge=1, le=10),
 ):
     """Single language step powering the real-time live demo progress bar."""
-    return run_single_language_step(language=language, per_feed=per_feed)
+    return run_single_language_step(language=language, per_feed=per_feed, yt_per_feed=1)
 
 
 @app.post("/api/py/ingest/finalize")
 def ingest_finalize(payload: FinalizeRunRequest):
-    """Logs the completed manual step-by-step run and releases the DB lock."""
+    """Logs the completed manual step-by-step run, enforces retention cap, and releases DB lock."""
     try:
         run = record_manual_run_summary(
             fetched_count=payload.fetched_count,
@@ -140,31 +145,79 @@ def ingest_finalize(payload: FinalizeRunRequest):
             alert_count=payload.alert_count,
             duration_ms=payload.duration_ms,
             trigger_source="manual",
+            details=payload.details,
         )
         return {"recorded": True, "run": run}
     finally:
         release_ingestion_lock()
 
 
+@app.get("/api/py/sources")
+def list_sources():
+    """Returns all 8 configured RSS/YouTube feeds plus live publisher domains saved in DB."""
+    rows = fetch_all(
+        "SELECT language, source, source_type, url FROM articles;",
+        "SELECT language, source, source_type, url FROM articles;",
+    )
+    domain_counts = Counter(extract_domain(r.get("url") or "") for r in rows)
+    source_counts = Counter(r.get("source") or "Unknown" for r in rows)
+    lang_type_counts = Counter((r.get("language") or "en", r.get("source_type") or "NEWS_RSS") for r in rows)
+
+    feeds = []
+    for f in get_configured_sources():
+        feeds.append(
+            {
+                **f,
+                "saved_count": lang_type_counts.get((f["language"], f["source_type"]), 0),
+            }
+        )
+
+    domains = [
+        {"domain": dom, "count": cnt}
+        for dom, cnt in domain_counts.most_common(20)
+    ]
+    publishers = [
+        {"source": src, "count": cnt}
+        for src, cnt in source_counts.most_common(20)
+    ]
+    return {
+        "feeds": feeds,
+        "domains": domains,
+        "publishers": publishers,
+        "total_saved": len(rows),
+        "storage": get_storage_counts(),
+    }
+
+
 @app.get("/api/py/ingest/runs")
 def list_ingestion_runs():
-    runs = fetch_all(
+    rows = fetch_all(
         """
         SELECT id, status, trigger_source, fetched_count, new_count, updated_count,
-               skipped_count, alert_count, languages, duration_ms, created_at
+               skipped_count, alert_count, languages, duration_ms, details_json, created_at
         FROM ingestion_runs
         ORDER BY id DESC
-        LIMIT 20;
+        LIMIT 30;
         """,
         """
         SELECT id, status, trigger_source, fetched_count, new_count, updated_count,
-               skipped_count, alert_count, languages, duration_ms, created_at
+               skipped_count, alert_count, languages, duration_ms, details_json, created_at
         FROM ingestion_runs
         ORDER BY id DESC
-        LIMIT 20;
+        LIMIT 30;
         """,
     )
-    return {"runs": runs, "lock": get_lock_status()}
+    runs = []
+    for r in rows:
+        item = dict(r)
+        raw = item.pop("details_json", "[]") or "[]"
+        try:
+            parsed = json.loads(raw)
+            item["details"] = parsed if isinstance(parsed, list) else []
+        except Exception:
+            item["details"] = []
+        runs.append(item)
+    return {"runs": runs, "lock": get_lock_status(), "storage": get_storage_counts()}
 
 
 @app.post("/api/py/youtube/analyze")
@@ -320,8 +373,8 @@ def list_webhook_logs():
 @app.get("/api/py/stats")
 def get_stats():
     rows = fetch_all(
-        "SELECT language, sentiment, urgency, department, alert_status, source_type, location FROM articles;",
-        "SELECT language, sentiment, urgency, department, alert_status, source_type, location FROM articles;",
+        "SELECT language, sentiment, urgency, department, alert_status, source_type, location, url, source FROM articles;",
+        "SELECT language, sentiment, urgency, department, alert_status, source_type, location, url, source FROM articles;",
     )
     runs = fetch_all(
         """
@@ -329,21 +382,26 @@ def get_stats():
                skipped_count, alert_count, duration_ms, created_at
         FROM ingestion_runs
         ORDER BY id DESC
-        LIMIT 8;
+        LIMIT 12;
         """,
         """
         SELECT id, status, trigger_source, fetched_count, new_count, updated_count,
                skipped_count, alert_count, duration_ms, created_at
         FROM ingestion_runs
         ORDER BY id DESC
-        LIMIT 8;
+        LIMIT 12;
         """,
     )
     by_lang = dict(Counter(r.get("language") or "en" for r in rows))
     by_sentiment = dict(Counter(r.get("sentiment") or "NEUTRAL" for r in rows))
+    by_urgency = dict(Counter(r.get("urgency") or "LOW" for r in rows))
     by_department = dict(Counter(r.get("department") or "Governance" for r in rows))
     by_source_type = dict(Counter(r.get("source_type") or "NEWS_RSS" for r in rows))
     by_location = dict(Counter(r.get("location") or "India" for r in rows))
+    by_domain = dict(Counter(extract_domain(r.get("url") or "") for r in rows).most_common(8))
+    total_fetched = sum(int(r.get("fetched_count") or 0) for r in runs)
+    total_skipped = sum(int(r.get("skipped_count") or 0) for r in runs)
+    duplicate_rate_pct = round((total_skipped / total_fetched) * 100) if total_fetched > 0 else 0
     open_alerts = sum(
         1
         for r in rows
@@ -352,11 +410,15 @@ def get_stats():
     return {
         "total_articles": len(rows),
         "open_alerts": open_alerts,
+        "duplicate_rate_pct": duplicate_rate_pct,
         "by_language": by_lang,
         "by_sentiment": by_sentiment,
+        "by_urgency": by_urgency,
         "by_department": by_department,
         "by_source_type": by_source_type,
         "by_location": by_location,
+        "by_domain": by_domain,
+        "storage": get_storage_counts(),
         "recent_runs": list(reversed(runs)),
         "last_run": runs[0] if runs else None,
         "lock": get_lock_status(),

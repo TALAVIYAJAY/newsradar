@@ -12,7 +12,7 @@ import re
 import time
 import xml.etree.ElementTree as ET
 from typing import Any, Dict, List, Optional
-from urllib.parse import quote_plus
+from urllib.parse import quote_plus, urlparse
 
 try:
     import httpx
@@ -35,21 +35,25 @@ RSS_FEEDS: List[Dict[str, str]] = [
     {
         "language": "en",
         "label": "English",
+        "query": "India government infrastructure OR health OR transport",
         "url": f"https://news.google.com/rss/search?q={quote_plus('India government infrastructure OR health OR transport')}&hl=en-IN&gl=IN&ceid=IN:en",
     },
     {
         "language": "hi",
         "label": "Hindi",
+        "query": "भारत सरकार नीति स्वास्थ्य सड़क",
         "url": f"https://news.google.com/rss/search?q={quote_plus('भारत सरकार नीति स्वास्थ्य सड़क')}&hl=hi&gl=IN&ceid=IN:hi",
     },
     {
         "language": "ta",
         "label": "Tamil",
+        "query": "தமிழ்நாடு அரசு செய்திகள்",
         "url": f"https://news.google.com/rss/search?q={quote_plus('தமிழ்நாடு அரசு செய்திகள்')}&hl=ta&gl=IN&ceid=IN:ta",
     },
     {
         "language": "pa",
         "label": "Punjabi",
+        "query": "ਪੰਜਾਬ ਸਰਕਾਰ ਖ਼ਬਰਾਂ",
         "url": f"https://news.google.com/rss/search?q={quote_plus('ਪੰਜਾਬ ਸਰਕਾਰ ਖ਼ਬਰਾਂ')}&hl=pa&gl=IN&ceid=IN:pa",
     },
 ]
@@ -61,24 +65,71 @@ YOUTUBE_FEEDS: List[Dict[str, str]] = [
     {
         "language": "en",
         "source": "DD News (YouTube)",
+        "channel_url": "https://www.youtube.com/channel/UCKwucPzHZ7zCUIf7If-Wo1g",
         "url": "https://www.youtube.com/feeds/videos.xml?channel_id=UCKwucPzHZ7zCUIf7If-Wo1g",
     },
     {
         "language": "hi",
         "source": "Aaj Tak (YouTube)",
+        "channel_url": "https://www.youtube.com/channel/UCt4t-jeY85JegMlZ-E5UWtA",
         "url": "https://www.youtube.com/feeds/videos.xml?channel_id=UCt4t-jeY85JegMlZ-E5UWtA",
     },
     {
         "language": "ta",
         "source": "Puthiya Thalaimurai (YouTube)",
+        "channel_url": "https://www.youtube.com/channel/UCmyKnNRH0wH-r8I-ceP-dsg",
         "url": "https://www.youtube.com/feeds/videos.xml?channel_id=UCmyKnNRH0wH-r8I-ceP-dsg",
     },
     {
         "language": "pa",
         "source": "PTC News (YouTube)",
+        "channel_url": "https://www.youtube.com/channel/UCQLEbraENUGWh6p1Rv664rQ",
         "url": "https://www.youtube.com/feeds/videos.xml?channel_id=UCQLEbraENUGWh6p1Rv664rQ",
     },
 ]
+
+
+def extract_domain(url: str) -> str:
+    """Extracts clean hostname without leading 'www.' for domain analytics."""
+    try:
+        host = (urlparse(url or "").netloc or "").lower().strip()
+        if host.startswith("www."):
+            host = host[4:]
+        return host or "unknown"
+    except Exception:
+        return "unknown"
+
+
+def get_configured_sources() -> List[Dict[str, str]]:
+    """Returns all 8 active ingestion feeds (4 Google News RSS + 4 YouTube Channel RSS)."""
+    out: List[Dict[str, str]] = []
+    for f in RSS_FEEDS:
+        out.append(
+            {
+                "id": f"rss-{f['language']}",
+                "source_type": "NEWS_RSS",
+                "language": f["language"],
+                "name": f"Google News ({f['label']})",
+                "domain": "news.google.com",
+                "query": f.get("query", ""),
+                "url": f["url"],
+                "limit_per_run": "2 articles",
+            }
+        )
+    for y in YOUTUBE_FEEDS:
+        out.append(
+            {
+                "id": f"yt-{y['language']}",
+                "source_type": "YOUTUBE",
+                "language": y["language"],
+                "name": y["source"],
+                "domain": "youtube.com",
+                "query": "Channel Atom RSS",
+                "url": y.get("channel_url", y["url"]),
+                "limit_per_run": "1 video",
+            }
+        )
+    return out
 
 YT_FEEDS_BY_LANG = {f["language"]: f for f in YOUTUBE_FEEDS}
 
@@ -203,7 +254,7 @@ def fetch_youtube_transcript(video_id: str, preferred_langs: Optional[List[str]]
                 parts.append(txt)
         full_text = re.sub(r"\s+", " ", " ".join(parts)).strip()
         if full_text:
-            return full_text[:4000], "FULL_TRANSCRIPT"
+            return full_text[:2500], "FULL_TRANSCRIPT"
     except Exception:
         return "", "METADATA_ONLY"
     return "", "METADATA_ONLY"
@@ -450,6 +501,7 @@ def _smart_upsert_items(items: List[Dict[str, str]], language: str) -> Dict[str,
 
     to_insert: List[Dict[str, str]] = []
     to_update: List[Dict[str, str]] = []
+    skipped_items: List[Dict[str, str]] = []
     skipped_count = 0
 
     seen_batch_titles = set()
@@ -461,12 +513,14 @@ def _smart_upsert_items(items: List[Dict[str, str]], language: str) -> Dict[str,
         if uh in existing_by_url:
             if existing_by_url[uh] == ch:
                 skipped_count += 1
+                skipped_items.append(it)
             else:
                 to_update.append(it)
             continue
 
         if (nt and nt in existing_titles) or (nt and nt in seen_batch_titles):
             skipped_count += 1
+            skipped_items.append(it)
             continue
 
         seen_batch_titles.add(nt)
@@ -584,22 +638,38 @@ def _smart_upsert_items(items: List[Dict[str, str]], language: str) -> Dict[str,
         {
             "title": a["english_title"],
             "source": a["source"],
+            "domain": extract_domain(a.get("url", "")),
+            "language": a.get("language", language),
             "urgency": a["urgency"],
             "action": "NEW",
             "source_type": a.get("source_type", "NEWS_RSS"),
             "transcript_status": a.get("transcript_status", "NONE"),
         }
-        for a in enriched_insert[:3]
+        for a in enriched_insert
     ] + [
         {
             "title": a["english_title"],
             "source": a["source"],
+            "domain": extract_domain(a.get("url", "")),
+            "language": a.get("language", language),
             "urgency": a["urgency"],
             "action": "UPDATED",
             "source_type": a.get("source_type", "NEWS_RSS"),
             "transcript_status": a.get("transcript_status", "NONE"),
         }
-        for a in enriched_update[:2]
+        for a in enriched_update
+    ] + [
+        {
+            "title": s["original_title"],
+            "source": s["source"],
+            "domain": extract_domain(s.get("url", "")),
+            "language": s.get("language", language),
+            "urgency": "LOW",
+            "action": "SKIPPED",
+            "source_type": s.get("source_type", "NEWS_RSS"),
+            "transcript_status": s.get("transcript_status", "NONE"),
+        }
+        for s in skipped_items
     ]
 
     return {
@@ -609,21 +679,22 @@ def _smart_upsert_items(items: List[Dict[str, str]], language: str) -> Dict[str,
         "updated_count": len(enriched_update),
         "skipped_count": skipped_count,
         "alert_count": alert_count,
-        "previews": previews,
+        "previews": previews[:8],
+        "details": previews[:16],
         "enriched_items": enriched,
     }
 
 
 def run_single_language_step(
-    language: str, per_feed: int = 4, include_youtube: bool = True
+    language: str, per_feed: int = 2, include_youtube: bool = True, yt_per_feed: int = 1
 ) -> Dict[str, Any]:
-    """Fetches & smart-upserts News RSS + YouTube RSS for ONE language (powers live UI progress bar)."""
+    """Fetches & smart-upserts News RSS + YouTube RSS for ONE language (minimal load default)."""
     from db import init_db
 
     init_db()
     start = time.perf_counter()
     news_items = fetch_rss_for_language(language, per_feed=per_feed)
-    yt_items = fetch_youtube_for_language(language, per_feed=2) if include_youtube else []
+    yt_items = fetch_youtube_for_language(language, per_feed=yt_per_feed) if include_youtube else []
     combined = news_items + yt_items
     res = _smart_upsert_items(combined, language)
     res["news_fetched"] = len(news_items)
@@ -845,13 +916,14 @@ def analyze_single_youtube_url(url: str, language: str = "en") -> Dict[str, Any]
     }
 
 
-def run_ingestion_cycle(per_feed: int = 4, trigger_source: str = "manual") -> Dict[str, Any]:
-    """Full atomic cycle across EN/HI/TA/PA with DB lock so cron & manual fetch never clash."""
+def run_ingestion_cycle(per_feed: int = 2, trigger_source: str = "manual") -> Dict[str, Any]:
+    """Full atomic cycle across EN/HI/TA/PA with DB lock, minimal load, and auto-retention pruning."""
     from db import (
         acquire_ingestion_lock,
         execute_write,
         get_db_mode,
         init_db,
+        prune_old_records,
         release_ingestion_lock,
     )
 
@@ -871,34 +943,40 @@ def run_ingestion_cycle(per_feed: int = 4, trigger_source: str = "manual") -> Di
         "skipped_count": 0,
         "alert_count": 0,
     }
+    details: List[Dict[str, Any]] = []
     try:
         for feed in RSS_FEEDS:
-            step = run_single_language_step(feed["language"], per_feed=per_feed)
+            step = run_single_language_step(feed["language"], per_feed=per_feed, yt_per_feed=1)
             for k in totals:
                 totals[k] += int(step.get(k, 0))
+            details.extend(step.get("details", []))
 
         duration_ms = int((time.perf_counter() - start) * 1000)
+        details_json = json.dumps(details[:24], ensure_ascii=False)
         execute_write(
             """
             INSERT INTO ingestion_runs
-                (status, trigger_source, fetched_count, new_count, updated_count, skipped_count, alert_count, languages, duration_ms, error_message)
-            VALUES ('COMPLETED', %s, %s, %s, %s, %s, %s, 'en,hi,ta,pa', %s, '');
+                (status, trigger_source, fetched_count, new_count, updated_count, skipped_count, alert_count, languages, duration_ms, error_message, details_json)
+            VALUES ('COMPLETED', %s, %s, %s, %s, %s, %s, 'en,hi,ta,pa', %s, '', %s);
             """,
             """
             INSERT INTO ingestion_runs
-                (status, trigger_source, fetched_count, new_count, updated_count, skipped_count, alert_count, languages, duration_ms, error_message)
-            VALUES ('COMPLETED', ?, ?, ?, ?, ?, ?, 'en,hi,ta,pa', ?, '');
+                (status, trigger_source, fetched_count, new_count, updated_count, skipped_count, alert_count, languages, duration_ms, error_message, details_json)
+            VALUES ('COMPLETED', ?, ?, ?, ?, ?, ?, 'en,hi,ta,pa', ?, '', ?);
             """,
             (
                 trigger_source, totals["fetched_count"], totals["new_count"],
-                totals["updated_count"], totals["skipped_count"], totals["alert_count"], duration_ms,
+                totals["updated_count"], totals["skipped_count"], totals["alert_count"],
+                duration_ms, details_json,
             ),
         )
+        pruned = prune_old_records()
         return {
             "status": "COMPLETED",
             "trigger_source": trigger_source,
             "db_mode": get_db_mode(),
             **totals,
+            "pruned": pruned,
             "duration_ms": duration_ms,
             "gemini_used": bool(os.getenv("GEMINI_API_KEY")),
         }
@@ -914,20 +992,27 @@ def record_manual_run_summary(
     alert_count: int,
     duration_ms: int,
     trigger_source: str = "manual",
+    details: Optional[List[Dict[str, Any]]] = None,
 ) -> Optional[Dict[str, Any]]:
-    from db import execute_write
+    from db import execute_write, prune_old_records
 
-    return execute_write(
+    details_json = json.dumps((details or [])[:24], ensure_ascii=False)
+    row = execute_write(
         """
         INSERT INTO ingestion_runs
-            (status, trigger_source, fetched_count, new_count, updated_count, skipped_count, alert_count, languages, duration_ms, error_message)
-        VALUES ('COMPLETED', %s, %s, %s, %s, %s, %s, 'en,hi,ta,pa', %s, '')
+            (status, trigger_source, fetched_count, new_count, updated_count, skipped_count, alert_count, languages, duration_ms, error_message, details_json)
+        VALUES ('COMPLETED', %s, %s, %s, %s, %s, %s, 'en,hi,ta,pa', %s, '', %s)
         RETURNING id, status, trigger_source, fetched_count, new_count, updated_count, skipped_count, alert_count, duration_ms, created_at;
         """,
         """
         INSERT INTO ingestion_runs
-            (status, trigger_source, fetched_count, new_count, updated_count, skipped_count, alert_count, languages, duration_ms, error_message)
-        VALUES ('COMPLETED', ?, ?, ?, ?, ?, ?, 'en,hi,ta,pa', ?, '');
+            (status, trigger_source, fetched_count, new_count, updated_count, skipped_count, alert_count, languages, duration_ms, error_message, details_json)
+        VALUES ('COMPLETED', ?, ?, ?, ?, ?, ?, 'en,hi,ta,pa', ?, '', ?);
         """,
-        (trigger_source, fetched_count, new_count, updated_count, skipped_count, alert_count, duration_ms),
+        (
+            trigger_source, fetched_count, new_count, updated_count,
+            skipped_count, alert_count, duration_ms, details_json,
+        ),
     )
+    prune_old_records()
+    return row

@@ -14,6 +14,10 @@ import time
 from typing import Any, Dict, List, Optional, Sequence
 
 LOCK_TTL_SECONDS = 90.0
+MAX_ARTICLES = 200
+MAX_ARTICLE_AGE_DAYS = 14
+MAX_RUNS = 30
+MAX_WEBHOOK_LOGS = 30
 
 try:
     import psycopg
@@ -127,6 +131,7 @@ def init_db() -> None:
                         languages TEXT NOT NULL DEFAULT 'en,hi,ta,pa',
                         duration_ms INTEGER NOT NULL DEFAULT 0,
                         error_message TEXT NOT NULL DEFAULT '',
+                        details_json TEXT NOT NULL DEFAULT '[]',
                         created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
                     );
                     """
@@ -135,6 +140,7 @@ def init_db() -> None:
                     "ALTER TABLE ingestion_runs ADD COLUMN IF NOT EXISTS trigger_source TEXT NOT NULL DEFAULT 'manual';",
                     "ALTER TABLE ingestion_runs ADD COLUMN IF NOT EXISTS updated_count INTEGER NOT NULL DEFAULT 0;",
                     "ALTER TABLE ingestion_runs ADD COLUMN IF NOT EXISTS skipped_count INTEGER NOT NULL DEFAULT 0;",
+                    "ALTER TABLE ingestion_runs ADD COLUMN IF NOT EXISTS details_json TEXT NOT NULL DEFAULT '[]';",
                 ):
                     cur.execute(sql)
 
@@ -226,6 +232,7 @@ def init_db() -> None:
                     languages TEXT NOT NULL DEFAULT 'en,hi,ta,pa',
                     duration_ms INTEGER NOT NULL DEFAULT 0,
                     error_message TEXT NOT NULL DEFAULT '',
+                    details_json TEXT NOT NULL DEFAULT '[]',
                     created_at TEXT NOT NULL DEFAULT (datetime('now'))
                 );
                 """
@@ -234,6 +241,7 @@ def init_db() -> None:
                 "ALTER TABLE ingestion_runs ADD COLUMN trigger_source TEXT NOT NULL DEFAULT 'manual';",
                 "ALTER TABLE ingestion_runs ADD COLUMN updated_count INTEGER NOT NULL DEFAULT 0;",
                 "ALTER TABLE ingestion_runs ADD COLUMN skipped_count INTEGER NOT NULL DEFAULT 0;",
+                "ALTER TABLE ingestion_runs ADD COLUMN details_json TEXT NOT NULL DEFAULT '[]';",
             ):
                 try:
                     conn.execute(col_sql)
@@ -361,3 +369,95 @@ def get_lock_status() -> Dict[str, Any]:
     locked_at = float(rows[0].get("locked_at_epoch") or 0)
     active = bool(locked_by) and (time.time() - locked_at) < LOCK_TTL_SECONDS
     return {"active": active, "locked_by": locked_by if active else ""}
+
+
+def get_storage_counts() -> Dict[str, Any]:
+    """Returns live row counts vs retention caps for the DB storage meter."""
+    init_db()
+    a_row = fetch_all("SELECT COUNT(*) AS c FROM articles;", "SELECT COUNT(*) AS c FROM articles;")
+    r_row = fetch_all("SELECT COUNT(*) AS c FROM ingestion_runs;", "SELECT COUNT(*) AS c FROM ingestion_runs;")
+    w_row = fetch_all("SELECT COUNT(*) AS c FROM webhook_logs;", "SELECT COUNT(*) AS c FROM webhook_logs;")
+    return {
+        "articles": int(a_row[0]["c"]) if a_row else 0,
+        "articles_cap": MAX_ARTICLES,
+        "max_age_days": MAX_ARTICLE_AGE_DAYS,
+        "runs": int(r_row[0]["c"]) if r_row else 0,
+        "runs_cap": MAX_RUNS,
+        "webhooks": int(w_row[0]["c"]) if w_row else 0,
+        "webhooks_cap": MAX_WEBHOOK_LOGS,
+    }
+
+
+def prune_old_records() -> Dict[str, int]:
+    """
+    Enforces minimal DB storage automatically after every cron/manual run:
+    - Deletes articles older than MAX_ARTICLE_AGE_DAYS (14d)
+    - Caps articles to MAX_ARTICLES (200 latest)
+    - Caps ingestion_runs to MAX_RUNS (30 latest)
+    - Caps webhook_logs to MAX_WEBHOOK_LOGS (30 latest)
+    """
+    init_db()
+    pruned = {"articles": 0, "runs": 0, "webhooks": 0}
+
+    if get_db_mode() == "postgres":
+        with psycopg.connect(get_database_url()) as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    f"DELETE FROM articles WHERE created_at < NOW() - INTERVAL '{MAX_ARTICLE_AGE_DAYS} days';"
+                )
+                pruned["articles"] += max(0, cur.rowcount or 0)
+                cur.execute(
+                    """
+                    DELETE FROM articles
+                    WHERE id NOT IN (
+                        SELECT id FROM articles ORDER BY id DESC LIMIT %s
+                    );
+                    """,
+                    (MAX_ARTICLES,),
+                )
+                pruned["articles"] += max(0, cur.rowcount or 0)
+                cur.execute(
+                    """
+                    DELETE FROM ingestion_runs
+                    WHERE id NOT IN (
+                        SELECT id FROM ingestion_runs ORDER BY id DESC LIMIT %s
+                    );
+                    """,
+                    (MAX_RUNS,),
+                )
+                pruned["runs"] += max(0, cur.rowcount or 0)
+                cur.execute(
+                    """
+                    DELETE FROM webhook_logs
+                    WHERE id NOT IN (
+                        SELECT id FROM webhook_logs ORDER BY id DESC LIMIT %s
+                    );
+                    """,
+                    (MAX_WEBHOOK_LOGS,),
+                )
+                pruned["webhooks"] += max(0, cur.rowcount or 0)
+            conn.commit()
+        return pruned
+
+    with sqlite3.connect(get_sqlite_path()) as conn:
+        cur = conn.execute(
+            f"DELETE FROM articles WHERE created_at < datetime('now', '-{MAX_ARTICLE_AGE_DAYS} days');"
+        )
+        pruned["articles"] += max(0, cur.rowcount or 0)
+        cur = conn.execute(
+            "DELETE FROM articles WHERE id NOT IN (SELECT id FROM articles ORDER BY id DESC LIMIT ?);",
+            (MAX_ARTICLES,),
+        )
+        pruned["articles"] += max(0, cur.rowcount or 0)
+        cur = conn.execute(
+            "DELETE FROM ingestion_runs WHERE id NOT IN (SELECT id FROM ingestion_runs ORDER BY id DESC LIMIT ?);",
+            (MAX_RUNS,),
+        )
+        pruned["runs"] += max(0, cur.rowcount or 0)
+        cur = conn.execute(
+            "DELETE FROM webhook_logs WHERE id NOT IN (SELECT id FROM webhook_logs ORDER BY id DESC LIMIT ?);",
+            (MAX_WEBHOOK_LOGS,),
+        )
+        pruned["webhooks"] += max(0, cur.rowcount or 0)
+        conn.commit()
+    return pruned

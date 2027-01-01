@@ -5,11 +5,16 @@ import {
   Activity,
   AlertTriangle,
   BarChart3,
+  Check,
   CheckCircle2,
+  ChevronDown,
+  ChevronUp,
   Clock,
+  Copy,
   Database,
   ExternalLink,
   Globe,
+  Layers,
   Loader2,
   MapPin,
   Newspaper,
@@ -18,12 +23,13 @@ import {
   RefreshCw,
   Search,
   Send,
+  ShieldCheck,
   Sparkles,
   Video,
   X,
 } from "lucide-react";
 
-type View = "feed" | "alerts" | "analytics" | "runs";
+type View = "feed" | "alerts" | "sources" | "analytics" | "runs";
 
 interface Article {
   id: number;
@@ -47,17 +53,14 @@ interface Article {
   created_at: string;
 }
 
-interface WebhookLog {
-  id: number;
-  event_type: string;
-  article_title: string;
-  urgency: string;
-  target_url: string;
-  signature: string;
-  delivery_status: string;
-  http_status: number;
-  response_note: string;
-  created_at: string;
+interface RunDetail {
+  title: string;
+  source: string;
+  domain?: string;
+  language?: string;
+  urgency?: string;
+  action: string;
+  source_type?: string;
 }
 
 interface IngestionRun {
@@ -71,17 +74,65 @@ interface IngestionRun {
   alert_count: number;
   languages: string;
   duration_ms: number;
+  details?: RunDetail[];
+  created_at: string;
+}
+
+interface StorageInfo {
+  articles: number;
+  articles_cap: number;
+  max_age_days: number;
+  runs: number;
+  runs_cap: number;
+  webhooks: number;
+  webhooks_cap: number;
+}
+
+interface FeedSource {
+  id: string;
+  source_type: string;
+  language: string;
+  name: string;
+  domain: string;
+  query: string;
+  url: string;
+  limit_per_run: string;
+  saved_count: number;
+}
+
+interface SourcesPayload {
+  feeds: FeedSource[];
+  domains: Array<{ domain: string; count: number }>;
+  publishers: Array<{ source: string; count: number }>;
+  total_saved: number;
+  storage?: StorageInfo;
+}
+
+interface WebhookLog {
+  id: number;
+  event_type: string;
+  article_title: string;
+  urgency: string;
+  target_url: string;
+  signature: string;
+  delivery_status: string;
+  http_status: number;
+  response_note: string;
   created_at: string;
 }
 
 interface Stats {
   total_articles: number;
   open_alerts: number;
+  duplicate_rate_pct?: number;
   by_language: Record<string, number>;
   by_sentiment: Record<string, number>;
+  by_urgency?: Record<string, number>;
   by_department: Record<string, number>;
   by_source_type?: Record<string, number>;
   by_location?: Record<string, number>;
+  by_domain?: Record<string, number>;
+  storage?: StorageInfo;
   recent_runs?: IngestionRun[];
   last_run: IngestionRun | null;
   lock?: { active: boolean; locked_by: string };
@@ -92,13 +143,6 @@ interface Health {
   status: string;
   db_mode?: string;
   has_gemini_key?: boolean;
-}
-
-interface StepPreview {
-  title: string;
-  source: string;
-  urgency: string;
-  action: string;
 }
 
 interface LiveProgress {
@@ -112,7 +156,7 @@ interface LiveProgress {
   updated: number;
   skipped: number;
   alerts: number;
-  previews: StepPreview[];
+  previews: RunDetail[];
   error: string | null;
 }
 
@@ -148,6 +192,15 @@ const URGENCY_STYLE: Record<string, string> = {
   LOW: "bg-white/[0.05] text-slate-400 border-white/[0.08]",
 };
 
+function cleanDomain(url: string): string {
+  try {
+    const h = new URL(url).hostname.toLowerCase();
+    return h.startsWith("www.") ? h.slice(4) : h;
+  } catch {
+    return "web";
+  }
+}
+
 function BarBreakdown({
   title,
   data,
@@ -172,9 +225,9 @@ function BarBreakdown({
         <div className="space-y-3">
           {entries.map(([key, count]) => (
             <div key={key} className="space-y-1">
-              <div className="flex items-center justify-between text-xs">
-                <span className="text-slate-300">{labelMap?.[key] || key}</span>
-                <span className="font-mono text-slate-400">
+              <div className="flex items-center justify-between gap-2 text-xs">
+                <span className="text-slate-300 truncate">{labelMap?.[key] || key}</span>
+                <span className="font-mono text-slate-400 shrink-0">
                   {count} <span className="text-slate-600">({Math.round((count / total) * 100)}%)</span>
                 </span>
               </div>
@@ -199,7 +252,6 @@ function SentimentDonut({ data }: { data: Record<string, number> }) {
   const total = pos + neu + neg;
   const r = 42;
   const circ = 2 * Math.PI * r;
-
   const seg = (val: number) => (total ? (val / total) * circ : 0);
   const posLen = seg(pos);
   const neuLen = seg(neu);
@@ -262,7 +314,10 @@ function RunHistoryChart({ runs }: { runs: IngestionRun[] }) {
   return (
     <div className="rounded-3xl border border-white/[0.08] bg-[#0d1424] p-5 space-y-4">
       <div className="flex flex-wrap items-center justify-between gap-2">
-        <h3 className="text-sm font-semibold text-white">Ingestion Efficiency (New vs Updated vs Duplicate)</h3>
+        <div>
+          <h3 className="text-sm font-semibold text-white">Ingestion Efficiency Over Time</h3>
+          <p className="text-[11px] text-slate-500">New vs Updated vs Skipped duplicates per run</p>
+        </div>
         <div className="flex items-center gap-3 text-[10px] text-slate-400">
           <span className="inline-flex items-center gap-1"><span className="w-2 h-2 rounded-sm bg-sky-500" />New</span>
           <span className="inline-flex items-center gap-1"><span className="w-2 h-2 rounded-sm bg-amber-400" />Updated</span>
@@ -270,9 +325,9 @@ function RunHistoryChart({ runs }: { runs: IngestionRun[] }) {
         </div>
       </div>
       {runs.length === 0 ? (
-        <p className="text-xs text-slate-500 py-8 text-center">No run history yet.</p>
+        <p className="text-xs text-slate-500 py-8 text-center">No run history yet. Click Fetch Live Now to start.</p>
       ) : (
-        <div className="h-36 flex items-end gap-3 px-2 pt-2">
+        <div className="h-40 flex items-end gap-2.5 px-2 pt-2">
           {runs.map((r) => {
             const newH = ((r.new_count || 0) / maxTotal) * 100;
             const updH = ((r.updated_count || 0) / maxTotal) * 100;
@@ -294,6 +349,44 @@ function RunHistoryChart({ runs }: { runs: IngestionRun[] }) {
   );
 }
 
+function StorageMeter({ storage }: { storage?: StorageInfo }) {
+  const rows = [
+    { label: "Articles (14d rolling)", used: storage?.articles ?? 0, cap: storage?.articles_cap ?? 200, bar: "bg-sky-500" },
+    { label: "Run History Logs", used: storage?.runs ?? 0, cap: storage?.runs_cap ?? 30, bar: "bg-indigo-500" },
+    { label: "Webhook Logs", used: storage?.webhooks ?? 0, cap: storage?.webhooks_cap ?? 30, bar: "bg-emerald-500" },
+  ];
+
+  return (
+    <div className="rounded-3xl border border-white/[0.08] bg-[#0d1424] p-5 space-y-4">
+      <div className="flex items-center justify-between gap-2">
+        <h3 className="text-sm font-semibold text-white flex items-center gap-2">
+          <Database className="w-4 h-4 text-sky-400" />
+          Auto-Retention Storage Cap
+        </h3>
+        <span className="text-[10px] px-2 py-0.5 rounded-full bg-emerald-500/15 text-emerald-300 border border-emerald-500/25">
+          Neon Free Safe (&lt;0.5 MB)
+        </span>
+      </div>
+      <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
+        {rows.map((r) => {
+          const pct = Math.min(100, Math.round((r.used / Math.max(1, r.cap)) * 100));
+          return (
+            <div key={r.label} className="rounded-2xl bg-black/25 border border-white/[0.06] p-3.5 space-y-2">
+              <div className="flex justify-between text-xs">
+                <span className="text-slate-400">{r.label}</span>
+                <span className="font-mono text-white">{r.used} / {r.cap}</span>
+              </div>
+              <div className="h-2 rounded-full bg-white/[0.06] overflow-hidden">
+                <div className={`h-full rounded-full ${r.bar} transition-all`} style={{ width: `${pct}%` }} />
+              </div>
+            </div>
+          );
+        })}
+      </div>
+    </div>
+  );
+}
+
 const INITIAL_PROGRESS: LiveProgress = {
   open: false,
   running: false,
@@ -309,10 +402,13 @@ const INITIAL_PROGRESS: LiveProgress = {
   error: null,
 };
 
+const CRON_ENDPOINT = "https://newsradar-beta.vercel.app/api/py/ingest/run?per_feed=2&source=cron";
+
 export default function HomePage() {
   const [view, setView] = useState<View>("feed");
   const [health, setHealth] = useState<Health>({ status: "checking" });
   const [stats, setStats] = useState<Stats | null>(null);
+  const [sourcesData, setSourcesData] = useState<SourcesPayload | null>(null);
   const [articles, setArticles] = useState<Article[]>([]);
   const [alerts, setAlerts] = useState<Article[]>([]);
   const [runs, setRuns] = useState<IngestionRun[]>([]);
@@ -325,11 +421,14 @@ export default function HomePage() {
   const [deptFilter, setDeptFilter] = useState<string>("");
   const [locationFilter, setLocationFilter] = useState<string>("");
   const [search, setSearch] = useState<string>("");
+
   const [ytUrl, setYtUrl] = useState<string>("");
   const [ytLang, setYtLang] = useState<string>("en");
   const [ytBusy, setYtBusy] = useState(false);
   const [webhookBusy, setWebhookBusy] = useState(false);
+  const [copiedCron, setCopiedCron] = useState(false);
   const [expandedTranscriptId, setExpandedTranscriptId] = useState<number | null>(null);
+  const [expandedRunId, setExpandedRunId] = useState<number | null>(null);
 
   const [loading, setLoading] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
@@ -351,18 +450,20 @@ export default function HomePage() {
       if (locationFilter) qs.set("location", locationFilter);
       if (search.trim()) qs.set("q", search.trim());
 
-      const [hRes, sRes, aRes, alRes, rRes, wRes] = await Promise.all([
+      const [hRes, sRes, srcRes, aRes, alRes, rRes, wRes] = await Promise.all([
         fetch("/api/py/health"),
         fetch("/api/py/stats"),
+        fetch("/api/py/sources"),
         fetch(`/api/py/articles?${qs.toString()}`),
         fetch("/api/py/alerts"),
         fetch("/api/py/ingest/runs"),
         fetch("/api/py/alerts/webhooks"),
       ]);
 
-      const [hJ, sJ, aJ, alJ, rJ, wJ] = await Promise.all([
+      const [hJ, sJ, srcJ, aJ, alJ, rJ, wJ] = await Promise.all([
         hRes.json(),
         sRes.json(),
+        srcRes.json(),
         aRes.json(),
         alRes.json(),
         rRes.json(),
@@ -371,6 +472,7 @@ export default function HomePage() {
 
       setHealth(hJ);
       if (sRes.ok) setStats(sJ);
+      if (srcRes.ok) setSourcesData(srcJ);
       if (aRes.ok) {
         setArticles(aJ.articles || []);
         setSearchMode(aJ.search_mode || "sql_filter");
@@ -395,7 +497,7 @@ export default function HomePage() {
       open: true,
       running: true,
       percent: 5,
-      currentLabel: "Acquiring ingestion lock (preventing cron clash)...",
+      currentLabel: "Acquiring DB lock (preventing cron clash)...",
     });
 
     try {
@@ -406,7 +508,7 @@ export default function HomePage() {
           running: false,
           percent: 100,
           currentLabel: "Sync already running",
-          error: "A 6-hour cron or manual sync is already running. Try again in a few seconds.",
+          error: "A scheduled cron or manual sync is already running. Try again in a few seconds.",
         }));
         return;
       }
@@ -417,18 +519,17 @@ export default function HomePage() {
       let skipped = 0;
       let alertCount = 0;
       const doneLangs: string[] = [];
-      let allPreviews: StepPreview[] = [];
+      let allDetails: RunDetail[] = [];
 
       for (let i = 0; i < LANG_ORDER.length; i++) {
         const lang = LANG_ORDER[i];
-        const basePct = 10 + i * 20;
         setProgress((p) => ({
           ...p,
-          percent: basePct,
-          currentLabel: `Fetching & translating ${lang.label} (${lang.code.toUpperCase()}) RSS feed...`,
+          percent: 10 + i * 20,
+          currentLabel: `Fetching 2 news + 1 YouTube (${lang.label})...`,
         }));
 
-        const stepRes = await fetch(`/api/py/ingest/step?language=${lang.code}&per_feed=4`, {
+        const stepRes = await fetch(`/api/py/ingest/step?language=${lang.code}&per_feed=2`, {
           method: "POST",
         });
         const step = await stepRes.json();
@@ -440,7 +541,7 @@ export default function HomePage() {
         skipped += step.skipped_count || 0;
         alertCount += step.alert_count || 0;
         doneLangs.push(lang.code);
-        allPreviews = [...(step.previews || []), ...allPreviews].slice(0, 6);
+        allDetails = [...(step.details || step.previews || []), ...allDetails].slice(0, 24);
 
         setProgress((p) => ({
           ...p,
@@ -451,7 +552,7 @@ export default function HomePage() {
           updated,
           skipped,
           alerts: alertCount,
-          previews: allPreviews,
+          previews: allDetails.slice(0, 8),
         }));
       }
 
@@ -466,6 +567,7 @@ export default function HomePage() {
           skipped_count: skipped,
           alert_count: alertCount,
           duration_ms: durationMs,
+          details: allDetails,
         }),
       });
 
@@ -473,7 +575,7 @@ export default function HomePage() {
         ...p,
         running: false,
         percent: 100,
-        currentLabel: `Done in ${(durationMs / 1000).toFixed(1)}s — DB lock released`,
+        currentLabel: `Done in ${(durationMs / 1000).toFixed(1)}s — retention cap enforced & lock released`,
       }));
       await loadAll();
     } catch (err) {
@@ -520,7 +622,7 @@ export default function HomePage() {
       const modeLabel =
         data.transcript_status === "FULL_TRANSCRIPT"
           ? `Full transcript (${data.transcript_chars} chars)`
-          : "Metadata fallback (captions unavailable/blocked)";
+          : "Metadata fallback";
       flash(`YouTube ${data.action}: "${data.title}" — ${modeLabel}`);
       setYtUrl("");
       setSourceTypeFilter("YOUTUBE");
@@ -553,15 +655,28 @@ export default function HomePage() {
     }
   };
 
-  const navItems: Array<{ id: View; label: string; icon: React.ComponentType<{ className?: string }>; badge?: number }> = [
+  const copyCronUrl = () => {
+    navigator.clipboard.writeText(CRON_ENDPOINT).catch(() => {});
+    setCopiedCron(true);
+    setTimeout(() => setCopiedCron(false), 2000);
+  };
+
+  const navItems: Array<{
+    id: View;
+    label: string;
+    icon: React.ComponentType<{ className?: string }>;
+    badge?: number;
+  }> = [
     { id: "feed", label: "Live Feed", icon: Newspaper },
-    { id: "alerts", label: "Urgent Alerts", icon: AlertTriangle, badge: stats?.open_alerts || 0 },
+    { id: "alerts", label: "Alerts", icon: AlertTriangle, badge: stats?.open_alerts || 0 },
+    { id: "sources", label: "Sources", icon: Layers },
     { id: "analytics", label: "Analytics", icon: BarChart3 },
     { id: "runs", label: "Automation", icon: Clock },
   ];
 
   const departments = Object.keys(stats?.by_department || {});
   const locations = Object.keys(stats?.by_location || {});
+  const storage = stats?.storage;
 
   return (
     <div className="min-h-screen flex bg-[#070b14] text-slate-100">
@@ -618,8 +733,8 @@ export default function HomePage() {
               <span className="capitalize text-sky-300">{health.db_mode || "auto"}</span>
             </div>
             <div className="flex justify-between">
-              <span className="text-slate-400">Cron</span>
-              <span className="text-indigo-300">Every 6 hrs</span>
+              <span className="text-slate-400">Storage</span>
+              <span className="font-mono text-slate-200">{storage?.articles ?? 0}/{storage?.articles_cap ?? 200}</span>
             </div>
             <div className="flex justify-between">
               <span className="text-slate-400">Gemini</span>
@@ -647,7 +762,7 @@ export default function HomePage() {
               {navItems.find((n) => n.id === view)?.label}
             </h1>
             <p className="hidden sm:block text-xs text-slate-400">
-              24/7 monitoring • Smart upsert deduplication • 6-hr cron + live fetch
+              8 live sources (4 News RSS + 4 YouTube) • Minimal load (200 row cap) • 6-hr cron
             </p>
           </div>
           <div className="flex items-center gap-2 shrink-0">
@@ -700,7 +815,7 @@ export default function HomePage() {
                     ) : (
                       <CheckCircle2 className="w-4 h-4 text-emerald-400" />
                     )}
-                    Live Ingestion Pipeline
+                    Live Ingestion Pipeline (Minimal Load: 2 News + 1 YT / lang)
                   </h2>
                   <p className="text-xs text-slate-400 mt-0.5">{progress.currentLabel}</p>
                 </div>
@@ -714,7 +829,6 @@ export default function HomePage() {
                 )}
               </div>
 
-              {/* Animated Progress Bar */}
               <div className="space-y-1.5">
                 <div className="h-2.5 rounded-full bg-white/[0.06] overflow-hidden">
                   <div
@@ -732,13 +846,10 @@ export default function HomePage() {
                         <span
                           key={l.code}
                           className={`px-2 py-0.5 rounded-full font-medium ${
-                            done
-                              ? "bg-emerald-500/20 text-emerald-300"
-                              : "bg-white/[0.05] text-slate-500"
+                            done ? "bg-emerald-500/20 text-emerald-300" : "bg-white/[0.05] text-slate-500"
                           }`}
                         >
-                          {done ? "✓ " : ""}
-                          {l.label}
+                          {done ? "✓ " : ""}{l.label}
                         </span>
                       );
                     })}
@@ -747,11 +858,10 @@ export default function HomePage() {
                 </div>
               </div>
 
-              {/* Live Counters */}
               <div className="grid grid-cols-2 sm:grid-cols-5 gap-2.5 text-center text-xs">
                 <div className="rounded-xl bg-black/30 border border-white/[0.06] p-2.5">
                   <p className="font-mono text-base font-bold text-white">{progress.fetched}</p>
-                  <p className="text-[10px] text-slate-400">Fetched</p>
+                  <p className="text-[10px] text-slate-400">Checked</p>
                 </div>
                 <div className="rounded-xl bg-black/30 border border-white/[0.06] p-2.5">
                   <p className="font-mono text-base font-bold text-sky-400">{progress.added}</p>
@@ -780,14 +890,23 @@ export default function HomePage() {
               {progress.previews.length > 0 && (
                 <div className="space-y-1.5 pt-2 border-t border-white/[0.06]">
                   <p className="text-[10px] uppercase tracking-wider text-slate-500">
-                    Latest Processed Stories
+                    What Happened in This Run
                   </p>
                   {progress.previews.map((pv, idx) => (
                     <div key={idx} className="flex items-center justify-between gap-2 text-xs">
-                      <span className="truncate text-slate-200">{pv.title}</span>
-                      <span className={`shrink-0 px-2 py-0.5 rounded-full text-[9px] font-bold ${
-                        pv.action === "UPDATED" ? "bg-amber-500/20 text-amber-300" : "bg-sky-500/20 text-sky-300"
-                      }`}>
+                      <span className="truncate text-slate-200">
+                        <span className="text-slate-500 font-mono mr-1.5">[{pv.domain || "web"}]</span>
+                        {pv.title}
+                      </span>
+                      <span
+                        className={`shrink-0 px-2 py-0.5 rounded-full text-[9px] font-bold ${
+                          pv.action === "UPDATED"
+                            ? "bg-amber-500/20 text-amber-300"
+                            : pv.action === "SKIPPED"
+                            ? "bg-slate-600/30 text-slate-300"
+                            : "bg-sky-500/20 text-sky-300"
+                        }`}
+                      >
                         {pv.action}
                       </span>
                     </div>
@@ -797,9 +916,9 @@ export default function HomePage() {
             </section>
           )}
 
+          {/* TAB 1: LIVE FEED */}
           {view === "feed" && (
             <>
-              {/* Analyze Any Public YouTube URL (Interview Demo Tool) */}
               <form
                 onSubmit={handleAnalyzeYouTube}
                 className="rounded-2xl border border-rose-500/20 bg-[#0d1424] p-3.5 flex flex-col sm:flex-row items-stretch sm:items-center gap-2.5"
@@ -811,7 +930,7 @@ export default function HomePage() {
                 <input
                   value={ytUrl}
                   onChange={(e) => setYtUrl(e.target.value)}
-                  placeholder="Paste any public YouTube video URL to extract transcript & summarize..."
+                  placeholder="Paste any public YouTube video link (analyzed directly with Gemini 3.1 Flash-Lite)..."
                   className="flex-1 px-3 py-2 rounded-xl bg-black/30 border border-white/[0.08] text-xs text-white placeholder-slate-500 focus:outline-none focus:border-rose-400"
                 />
                 <select
@@ -904,9 +1023,7 @@ export default function HomePage() {
                   >
                     <option value="">All Departments</option>
                     {departments.map((d) => (
-                      <option key={d} value={d}>
-                        {d}
-                      </option>
+                      <option key={d} value={d}>{d}</option>
                     ))}
                   </select>
                   <select
@@ -916,9 +1033,7 @@ export default function HomePage() {
                   >
                     <option value="">All Locations</option>
                     {locations.map((loc) => (
-                      <option key={loc} value={loc}>
-                        {loc}
-                      </option>
+                      <option key={loc} value={loc}>{loc}</option>
                     ))}
                   </select>
                 </div>
@@ -927,9 +1042,9 @@ export default function HomePage() {
               {articles.length === 0 ? (
                 <div className="rounded-3xl border border-dashed border-white/[0.1] bg-[#0d1424]/60 p-12 text-center space-y-3">
                   <Globe className="w-8 h-8 text-sky-500/70 mx-auto" />
-                  <p className="text-sm font-medium text-white">No articles ingested yet</p>
+                  <p className="text-sm font-medium text-white">Database is clean — no articles yet</p>
                   <p className="text-xs text-slate-400 max-w-md mx-auto">
-                    Click <strong>Fetch Live Now</strong> to watch live EN, HI, TA &amp; PA scraping with progress bar and duplicate detection.
+                    Click <strong>Fetch Live Now</strong> to pull 2 news + 1 YouTube clip per language (EN, HI, TA, PA).
                   </p>
                 </div>
               ) : (
@@ -967,9 +1082,6 @@ export default function HomePage() {
                           <span className={`px-2 py-0.5 rounded-full border ${SENTIMENT_STYLE[a.sentiment] || SENTIMENT_STYLE.NEUTRAL}`}>
                             {a.sentiment}
                           </span>
-                          <span className="px-2 py-0.5 rounded-full bg-white/[0.04] text-slate-300 border border-white/[0.08]">
-                            {a.department}
-                          </span>
                           {a.location && (
                             <span className="inline-flex items-center gap-0.5 px-2 py-0.5 rounded-full bg-teal-500/15 text-teal-300 border border-teal-500/25">
                               <MapPin className="w-2.5 h-2.5" />
@@ -990,18 +1102,14 @@ export default function HomePage() {
                         </p>
                         {a.entities && (
                           <div className="flex flex-wrap gap-1">
-                            {a.entities
-                              .split(",")
-                              .map((e) => e.trim())
-                              .filter(Boolean)
-                              .map((ent) => (
-                                <span
-                                  key={ent}
-                                  className="px-2 py-0.5 rounded-md bg-white/[0.04] text-[10px] text-slate-400 border border-white/[0.06]"
-                                >
-                                  #{ent}
-                                </span>
-                              ))}
+                            {a.entities.split(",").map((e) => e.trim()).filter(Boolean).map((ent) => (
+                              <span
+                                key={ent}
+                                className="px-2 py-0.5 rounded-md bg-white/[0.04] text-[10px] text-slate-400 border border-white/[0.06]"
+                              >
+                                #{ent}
+                              </span>
+                            ))}
                           </div>
                         )}
                         {a.transcript_text && (
@@ -1024,14 +1132,16 @@ export default function HomePage() {
                         )}
                       </div>
                       <div className="flex items-center justify-between gap-2 pt-3 border-t border-white/[0.06] text-[11px]">
-                        <span className="text-slate-400 truncate">{a.source}</span>
+                        <span className="text-slate-400 truncate">
+                          {a.source} • <span className="font-mono text-slate-500">{cleanDomain(a.url)}</span>
+                        </span>
                         <a
                           href={a.url}
                           target="_blank"
                           rel="noreferrer"
                           className="inline-flex items-center gap-1 text-sky-400 hover:text-sky-300 shrink-0"
                         >
-                          Source <ExternalLink className="w-3 h-3" />
+                          Open <ExternalLink className="w-3 h-3" />
                         </a>
                       </div>
                     </article>
@@ -1041,6 +1151,7 @@ export default function HomePage() {
             </>
           )}
 
+          {/* TAB 2: ALERTS */}
           {view === "alerts" && (
             alerts.length === 0 ? (
               <div className="rounded-3xl border border-dashed border-white/[0.1] bg-[#0d1424]/60 p-12 text-center text-xs text-slate-400">
@@ -1064,6 +1175,7 @@ export default function HomePage() {
                         </span>
                         <span className="text-slate-300">{a.department}</span>
                         <span className="text-slate-500">• {LANG_LABEL[a.language] || a.language}</span>
+                        <span className="text-slate-500">• {a.location || "India"}</span>
                         <span className="px-2 py-0.5 rounded-full text-[10px] bg-white/[0.06] text-slate-300">
                           {a.alert_status}
                         </span>
@@ -1096,37 +1208,129 @@ export default function HomePage() {
             )
           )}
 
+          {/* TAB 3: SOURCES (EXACT FEEDS & DOMAINS) */}
+          {view === "sources" && (
+            <div className="space-y-5">
+              <div className="rounded-3xl border border-white/[0.08] bg-[#0d1424] overflow-hidden">
+                <div className="px-5 py-4 border-b border-white/[0.07] flex flex-wrap items-center justify-between gap-2">
+                  <div>
+                    <h2 className="text-sm font-semibold text-white flex items-center gap-2">
+                      <Layers className="w-4 h-4 text-sky-400" />
+                      Active Monitored Sources ({sourcesData?.feeds.length || 8} feeds)
+                    </h2>
+                    <p className="text-xs text-slate-400 mt-0.5">
+                      Every exact RSS query &amp; YouTube channel fetched by cron and Fetch Live Now.
+                    </p>
+                  </div>
+                  <span className="text-[11px] font-mono text-emerald-300 bg-emerald-500/10 border border-emerald-500/25 px-2.5 py-1 rounded-full">
+                    Max 12 items checked / run
+                  </span>
+                </div>
+                <div className="overflow-x-auto">
+                  <table className="w-full text-xs text-left">
+                    <thead className="bg-white/[0.02] text-slate-400 border-b border-white/[0.07]">
+                      <tr>
+                        <th className="py-3 px-4">Source Name</th>
+                        <th className="py-3 px-4">Type</th>
+                        <th className="py-3 px-4">Lang</th>
+                        <th className="py-3 px-4">Domain</th>
+                        <th className="py-3 px-4">Query / Feed</th>
+                        <th className="py-3 px-4">Limit / Run</th>
+                        <th className="py-3 px-4">Saved</th>
+                        <th className="py-3 px-4">Link</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-white/[0.05]">
+                      {(sourcesData?.feeds || []).map((f) => (
+                        <tr key={f.id} className="hover:bg-white/[0.02]">
+                          <td className="py-3 px-4 font-medium text-white">{f.name}</td>
+                          <td className="py-3 px-4">
+                            <span
+                              className={`px-2 py-0.5 rounded-full text-[10px] font-semibold ${
+                                f.source_type === "YOUTUBE"
+                                  ? "bg-rose-500/20 text-rose-200"
+                                  : "bg-sky-500/20 text-sky-200"
+                              }`}
+                            >
+                              {SOURCE_TYPE_LABEL[f.source_type] || f.source_type}
+                            </span>
+                          </td>
+                          <td className="py-3 px-4 uppercase font-mono text-slate-300">{f.language}</td>
+                          <td className="py-3 px-4 font-mono text-slate-400">{f.domain}</td>
+                          <td className="py-3 px-4 text-slate-300 max-w-[220px] truncate">{f.query}</td>
+                          <td className="py-3 px-4 text-slate-400">{f.limit_per_run}</td>
+                          <td className="py-3 px-4 font-mono text-emerald-300">{f.saved_count}</td>
+                          <td className="py-3 px-4">
+                            <a href={f.url} target="_blank" rel="noreferrer" className="text-sky-400 hover:text-sky-300">
+                              <ExternalLink className="w-3.5 h-3.5" />
+                            </a>
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              </div>
+
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-5">
+                <BarBreakdown
+                  title="Saved Publisher Domains"
+                  data={Object.fromEntries((sourcesData?.domains || []).map((d) => [d.domain, d.count]))}
+                  colorClass="bg-indigo-500"
+                />
+                <BarBreakdown
+                  title="Saved Outlets / Channels"
+                  data={Object.fromEntries((sourcesData?.publishers || []).map((p) => [p.source, p.count]))}
+                  colorClass="bg-teal-500"
+                />
+              </div>
+            </div>
+          )}
+
+          {/* TAB 4: ANALYTICS (4 CLEAR EXECUTIVE ROWS) */}
           {view === "analytics" && (
-            <div className="space-y-6">
+            <div className="space-y-5">
+              {/* Row 1: 4 Hero KPIs */}
               <div className="grid grid-cols-2 lg:grid-cols-4 gap-4">
                 <div className="rounded-3xl border border-white/[0.08] bg-[#0d1424] p-5">
                   <Newspaper className="w-5 h-5 text-sky-400 mb-3" />
-                  <p className="text-2xl font-bold font-mono text-white">{stats?.total_articles ?? 0}</p>
-                  <p className="text-xs text-slate-400 mt-1">Unique Articles</p>
+                  <p className="text-2xl font-bold font-mono text-white">
+                    {stats?.total_articles ?? 0}
+                    <span className="text-xs font-normal text-slate-500"> / {storage?.articles_cap ?? 200}</span>
+                  </p>
+                  <p className="text-xs text-slate-400 mt-1">Active Stories (14d cap)</p>
                 </div>
                 <div className="rounded-3xl border border-white/[0.08] bg-[#0d1424] p-5">
                   <AlertTriangle className="w-5 h-5 text-rose-400 mb-3" />
                   <p className="text-2xl font-bold font-mono text-white">{stats?.open_alerts ?? 0}</p>
-                  <p className="text-xs text-slate-400 mt-1">Open Alerts</p>
+                  <p className="text-xs text-slate-400 mt-1">Open Urgent Alerts</p>
                 </div>
                 <div className="rounded-3xl border border-white/[0.08] bg-[#0d1424] p-5">
-                  <Globe className="w-5 h-5 text-indigo-400 mb-3" />
-                  <p className="text-2xl font-bold font-mono text-white">4</p>
-                  <p className="text-xs text-slate-400 mt-1">EN / HI / TA / PA</p>
+                  <ShieldCheck className="w-5 h-5 text-emerald-400 mb-3" />
+                  <p className="text-2xl font-bold font-mono text-emerald-300">
+                    {stats?.duplicate_rate_pct ?? 0}%
+                  </p>
+                  <p className="text-xs text-slate-400 mt-1">Duplicates Skipped (Quota Saved)</p>
                 </div>
                 <div className="rounded-3xl border border-white/[0.08] bg-[#0d1424] p-5">
-                  <Database className="w-5 h-5 text-emerald-400 mb-3" />
+                  <Database className="w-5 h-5 text-indigo-400 mb-3" />
                   <p className="text-2xl font-bold capitalize text-white">{stats?.db_mode || "auto"}</p>
-                  <p className="text-xs text-slate-400 mt-1">Active DB Engine</p>
+                  <p className="text-xs text-slate-400 mt-1">
+                    {stats?.last_run ? `Last run: ${stats.last_run.duration_ms} ms` : "No runs yet"}
+                  </p>
                 </div>
               </div>
 
-              <div className="grid grid-cols-1 lg:grid-cols-2 gap-5">
-                <SentimentDonut data={stats?.by_sentiment || {}} />
-                <RunHistoryChart runs={stats?.recent_runs || []} />
-              </div>
+              {/* Row 2: Ingestion Efficiency Over Time */}
+              <RunHistoryChart runs={stats?.recent_runs || []} />
 
-              <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-5">
+              {/* Row 3: Where News Comes From */}
+              <div className="grid grid-cols-1 md:grid-cols-3 gap-5">
+                <BarBreakdown
+                  title="Top Domains"
+                  data={stats?.by_domain || {}}
+                  colorClass="bg-indigo-500"
+                />
                 <BarBreakdown
                   title="By Source Type"
                   data={stats?.by_source_type || {}}
@@ -1138,6 +1342,16 @@ export default function HomePage() {
                   data={stats?.by_language || {}}
                   colorClass="bg-sky-500"
                   labelMap={LANG_LABEL}
+                />
+              </div>
+
+              {/* Row 4: What's Happening (Triage) */}
+              <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-5">
+                <SentimentDonut data={stats?.by_sentiment || {}} />
+                <BarBreakdown
+                  title="By Urgency"
+                  data={stats?.by_urgency || {}}
+                  colorClass="bg-amber-500"
                 />
                 <BarBreakdown
                   title="By Department"
@@ -1153,37 +1367,132 @@ export default function HomePage() {
             </div>
           )}
 
+          {/* TAB 5: AUTOMATION (RETENTION + CRON + EXPANDABLE LOGS + WEBHOOKS) */}
           {view === "runs" && (
             <div className="space-y-5">
-              <div className="rounded-3xl border border-sky-400/25 bg-[#0d1424] p-6 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
-                <div className="space-y-1">
-                  <h2 className="text-sm font-semibold text-white flex items-center gap-2">
-                    <Sparkles className="w-4 h-4 text-sky-400" />
-                    6-Hour Cron + Race-Safe Live Fetch
-                  </h2>
-                  <p className="text-xs text-slate-400">
-                    GitHub Actions runs <code className="text-sky-300">0 */6 * * *</code> automatically.
-                    DB lock (90s TTL) prevents clashes with manual demos. Ready-to-import{" "}
-                    <code className="text-emerald-300">n8n/newsradar-workflow.json</code> included.
-                  </p>
+              <StorageMeter storage={storage} />
+
+              <div className="rounded-3xl border border-sky-400/25 bg-[#0d1424] p-5 space-y-4">
+                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                  <div className="space-y-1">
+                    <h2 className="text-sm font-semibold text-white flex items-center gap-2">
+                      <Sparkles className="w-4 h-4 text-sky-400" />
+                      External Cron Setup (`cron-job.org` — Every 6 Hours)
+                    </h2>
+                    <p className="text-xs text-slate-400">
+                      Method: <strong className="text-white">POST</strong> • Minimal load: 2 news + 1 YouTube per language • Auto-prunes older rows &amp; 90s DB lock prevents clashes.
+                    </p>
+                  </div>
+                  <div className="flex items-center gap-2 shrink-0">
+                    <button
+                      onClick={handleTestWebhook}
+                      disabled={webhookBusy}
+                      className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-semibold cursor-pointer disabled:opacity-60"
+                    >
+                      <Send className="w-3.5 h-3.5" />
+                      {webhookBusy ? "Sending..." : "Test Webhook"}
+                    </button>
+                    <button
+                      onClick={handleFetchLiveNow}
+                      disabled={progress.running}
+                      className="px-3.5 py-2 rounded-xl bg-sky-500 hover:bg-sky-400 text-white text-xs font-semibold cursor-pointer disabled:opacity-60"
+                    >
+                      {progress.running ? "Fetching..." : "Fetch Live Now"}
+                    </button>
+                  </div>
                 </div>
-                <div className="flex items-center gap-2 shrink-0">
+                <div className="flex items-center gap-2 rounded-xl bg-black/35 border border-white/[0.08] px-3 py-2">
+                  <code className="text-[11px] text-sky-300 truncate flex-1">{CRON_ENDPOINT}</code>
                   <button
-                    onClick={handleTestWebhook}
-                    disabled={webhookBusy}
-                    className="inline-flex items-center gap-1.5 px-3.5 py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-semibold cursor-pointer disabled:opacity-60"
+                    onClick={copyCronUrl}
+                    className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-white/[0.06] hover:bg-white/[0.12] text-[11px] text-slate-200 cursor-pointer shrink-0"
                   >
-                    <Send className="w-3.5 h-3.5" />
-                    {webhookBusy ? "Sending..." : "Test Alert Webhook"}
-                  </button>
-                  <button
-                    onClick={handleFetchLiveNow}
-                    disabled={progress.running}
-                    className="px-4 py-2.5 rounded-xl bg-sky-500 hover:bg-sky-400 text-white text-xs font-semibold cursor-pointer disabled:opacity-60"
-                  >
-                    {progress.running ? "Fetching..." : "Fetch Live Now"}
+                    {copiedCron ? <Check className="w-3 h-3 text-emerald-400" /> : <Copy className="w-3 h-3" />}
+                    {copiedCron ? "Copied" : "Copy URL"}
                   </button>
                 </div>
+              </div>
+
+              {/* Expandable Ingestion Run History */}
+              <div className="rounded-3xl border border-white/[0.08] bg-[#0d1424] overflow-hidden">
+                <div className="px-5 py-4 border-b border-white/[0.07] flex items-center justify-between">
+                  <h3 className="text-sm font-semibold text-white flex items-center gap-2">
+                    <Activity className="w-4 h-4 text-emerald-400" />
+                    Cron &amp; Manual Run History ({runs.length} / {storage?.runs_cap ?? 30})
+                  </h3>
+                  <span className="text-[11px] text-slate-500">Click any row to see exact stories</span>
+                </div>
+                {runs.length === 0 ? (
+                  <p className="p-8 text-center text-xs text-slate-500">No ingestion runs recorded yet.</p>
+                ) : (
+                  <div className="divide-y divide-white/[0.05]">
+                    {runs.map((r) => {
+                      const open = expandedRunId === r.id;
+                      const details = r.details || [];
+                      return (
+                        <div key={r.id}>
+                          <button
+                            type="button"
+                            onClick={() => setExpandedRunId(open ? null : r.id)}
+                            className="w-full px-5 py-3 flex flex-wrap items-center justify-between gap-3 text-xs hover:bg-white/[0.03] cursor-pointer text-left"
+                          >
+                            <div className="flex items-center gap-3">
+                              <span className="font-mono text-slate-400">#{r.id}</span>
+                              <span
+                                className={`px-2 py-0.5 rounded-full text-[10px] font-semibold uppercase ${
+                                  r.trigger_source === "cron"
+                                    ? "bg-indigo-500/20 text-indigo-300"
+                                    : "bg-sky-500/20 text-sky-300"
+                                }`}
+                              >
+                                {r.trigger_source || "manual"}
+                              </span>
+                              <span className="text-slate-300 font-mono">
+                                Checked {r.fetched_count}
+                              </span>
+                              <span className="text-sky-300 font-mono">+{r.new_count} new</span>
+                              <span className="text-amber-300 font-mono">↻{r.updated_count ?? 0}</span>
+                              <span className="text-slate-500 font-mono">↷{r.skipped_count ?? 0}</span>
+                            </div>
+                            <div className="flex items-center gap-3 text-slate-400 font-mono">
+                              <span>{r.duration_ms} ms</span>
+                              {open ? <ChevronUp className="w-4 h-4" /> : <ChevronDown className="w-4 h-4" />}
+                            </div>
+                          </button>
+                          {open && (
+                            <div className="px-5 pb-4 pt-1 bg-black/20 space-y-1.5">
+                              {details.length === 0 ? (
+                                <p className="text-[11px] text-slate-500 py-2">No story-level details recorded for this run.</p>
+                              ) : (
+                                details.map((d, i) => (
+                                  <div key={i} className="flex items-center justify-between gap-2 text-[11px]">
+                                    <span className="truncate text-slate-300">
+                                      <span className="font-mono text-slate-500 mr-1.5">
+                                        [{(d.language || "").toUpperCase()} • {d.domain || "web"}]
+                                      </span>
+                                      {d.title}
+                                    </span>
+                                    <span
+                                      className={`shrink-0 px-2 py-0.5 rounded-full text-[9px] font-bold ${
+                                        d.action === "UPDATED"
+                                          ? "bg-amber-500/20 text-amber-300"
+                                          : d.action === "SKIPPED"
+                                          ? "bg-slate-600/30 text-slate-300"
+                                          : "bg-sky-500/20 text-sky-300"
+                                      }`}
+                                    >
+                                      {d.action}
+                                    </span>
+                                  </div>
+                                ))
+                              )}
+                            </div>
+                          )}
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
               </div>
 
               {/* HMAC-SHA256 Alert Webhook Delivery Logs */}
@@ -1191,13 +1500,13 @@ export default function HomePage() {
                 <div className="px-5 py-4 border-b border-white/[0.07] flex items-center justify-between gap-2">
                   <h3 className="text-sm font-semibold text-white flex items-center gap-2">
                     <Send className="w-4 h-4 text-emerald-400" />
-                    Alert Webhook Dispatch Logs ({webhookLogs.length})
+                    Alert Webhook Logs ({webhookLogs.length} / {storage?.webhooks_cap ?? 30})
                   </h3>
                   <span className="text-[10px] font-mono text-slate-400">HMAC-SHA256 Signed</span>
                 </div>
                 {webhookLogs.length === 0 ? (
                   <p className="p-6 text-center text-xs text-slate-500">
-                    No webhook dispatches yet. Click <strong>Test Alert Webhook</strong> to preview a signed payload.
+                    No webhook dispatches yet. Click <strong>Test Webhook</strong> to preview a signed payload.
                   </p>
                 ) : (
                   <div className="overflow-x-auto">
@@ -1237,67 +1546,14 @@ export default function HomePage() {
                   </div>
                 )}
               </div>
-
-              <div className="rounded-3xl border border-white/[0.08] bg-[#0d1424] overflow-hidden">
-                <div className="px-5 py-4 border-b border-white/[0.07]">
-                  <h3 className="text-sm font-semibold text-white flex items-center gap-2">
-                    <Activity className="w-4 h-4 text-emerald-400" />
-                    Ingestion Run History ({runs.length})
-                  </h3>
-                </div>
-                {runs.length === 0 ? (
-                  <p className="p-8 text-center text-xs text-slate-500">No ingestion runs recorded yet.</p>
-                ) : (
-                  <div className="overflow-x-auto">
-                    <table className="w-full text-xs text-left">
-                      <thead className="bg-white/[0.02] text-slate-400 border-b border-white/[0.07]">
-                        <tr>
-                          <th className="py-3 px-5">Run</th>
-                          <th className="py-3 px-5">Source</th>
-                          <th className="py-3 px-5">Fetched</th>
-                          <th className="py-3 px-5">New</th>
-                          <th className="py-3 px-5">Updated</th>
-                          <th className="py-3 px-5">Skipped</th>
-                          <th className="py-3 px-5">Alerts</th>
-                          <th className="py-3 px-5">Time</th>
-                        </tr>
-                      </thead>
-                      <tbody className="divide-y divide-white/[0.05]">
-                        {runs.map((r) => (
-                          <tr key={r.id}>
-                            <td className="py-3 px-5 font-mono text-slate-400">#{r.id}</td>
-                            <td className="py-3 px-5">
-                              <span
-                                className={`px-2 py-0.5 rounded-full text-[10px] font-semibold uppercase ${
-                                  r.trigger_source === "cron"
-                                    ? "bg-indigo-500/20 text-indigo-300"
-                                    : "bg-sky-500/20 text-sky-300"
-                                }`}
-                              >
-                                {r.trigger_source || "manual"}
-                              </span>
-                            </td>
-                            <td className="py-3 px-5 font-mono">{r.fetched_count}</td>
-                            <td className="py-3 px-5 font-mono text-sky-300">{r.new_count}</td>
-                            <td className="py-3 px-5 font-mono text-amber-300">{r.updated_count ?? 0}</td>
-                            <td className="py-3 px-5 font-mono text-slate-400">{r.skipped_count ?? 0}</td>
-                            <td className="py-3 px-5 font-mono text-rose-300">{r.alert_count}</td>
-                            <td className="py-3 px-5 font-mono text-slate-400">{r.duration_ms} ms</td>
-                          </tr>
-                        ))}
-                      </tbody>
-                    </table>
-                  </div>
-                )}
-              </div>
             </div>
           )}
         </main>
       </div>
 
       {/* Mobile Bottom Nav */}
-      <nav className="lg:hidden fixed bottom-0 inset-x-0 z-30 border-t border-white/[0.08] bg-[#0a0f1c]/95 backdrop-blur-xl px-2 py-1.5">
-        <div className="grid grid-cols-4 gap-1">
+      <nav className="lg:hidden fixed bottom-0 inset-x-0 z-30 border-t border-white/[0.08] bg-[#0a0f1c]/95 backdrop-blur-xl px-1.5 py-1.5">
+        <div className="grid grid-cols-5 gap-1">
           {navItems.map((item) => {
             const Icon = item.icon;
             const active = view === item.id;
@@ -1312,7 +1568,7 @@ export default function HomePage() {
                 <Icon className="w-4 h-4" />
                 <span>{item.label.split(" ")[0]}</span>
                 {item.badge ? (
-                  <span className="absolute top-1 right-4 w-2 h-2 rounded-full bg-rose-500" />
+                  <span className="absolute top-1 right-2.5 w-2 h-2 rounded-full bg-rose-500" />
                 ) : null}
               </button>
             );
