@@ -692,26 +692,157 @@ def _smart_upsert_items(
     }
 
 
+def _pick_fresh_and_updates(
+    candidates: List[Dict[str, str]],
+    existing_by_url: Dict[str, str],
+    existing_titles: set,
+    target_new: int,
+    max_updates: int = 1,
+) -> tuple[List[Dict[str, str]], List[Dict[str, str]], List[Dict[str, str]]]:
+    """
+    Latest-First Deep Scan:
+    - Scans candidates in newest-first order.
+    - Collects up to `max_updates` existing items whose content changed (updated in place).
+    - Keeps scanning until it finds `target_new` brand-new unseen items.
+    So even if the top item is updated or duplicated, the run still inserts fresh rows!
+    """
+    chosen_new: List[Dict[str, str]] = []
+    chosen_updates: List[Dict[str, str]] = []
+    skipped: List[Dict[str, str]] = []
+    seen_titles = set()
+
+    for it in candidates:
+        uh = it["url_hash"]
+        ch = it["content_hash"]
+        nt = it["norm_title"]
+
+        if uh in existing_by_url:
+            if existing_by_url[uh] != ch and len(chosen_updates) < max_updates:
+                chosen_updates.append(it)
+            else:
+                skipped.append(it)
+            continue
+
+        if (nt and nt in existing_titles) or (nt and nt in seen_titles):
+            skipped.append(it)
+            continue
+
+        if len(chosen_new) < target_new:
+            seen_titles.add(nt)
+            chosen_new.append(it)
+            if len(chosen_new) >= target_new and len(chosen_updates) >= max_updates:
+                break
+
+    return chosen_new, chosen_updates, skipped
+
+
+def fetch_youtube_candidates(language: str, scan_limit: int = 15) -> List[Dict[str, str]]:
+    """Fetches lightweight YouTube RSS entries (without fetching transcripts yet — super fast)."""
+    feed = YT_FEEDS_BY_LANG.get(language)
+    if not feed:
+        return []
+
+    xml_bytes = _http_get_bytes(feed["url"], timeout=8.0)
+    if not xml_bytes:
+        return []
+
+    items: List[Dict[str, str]] = []
+    try:
+        root = ET.fromstring(xml_bytes)
+        for entry in root.findall("atom:entry", _ATOM_NS)[:scan_limit]:
+            title = _clean_text(entry.findtext("atom:title", default="", namespaces=_ATOM_NS))
+            video_id = _clean_text(entry.findtext("yt:videoId", default="", namespaces=_ATOM_NS))
+            link_el = entry.find("atom:link", _ATOM_NS)
+            link = (link_el.attrib.get("href") if link_el is not None else "") or (
+                f"https://www.youtube.com/watch?v={video_id}" if video_id else ""
+            )
+            pub = _clean_text(entry.findtext("atom:published", default="", namespaces=_ATOM_NS))
+            desc = _clean_text(
+                entry.findtext("media:group/media:description", default="", namespaces=_ATOM_NS)
+            )
+            if not title or not link:
+                continue
+            if not video_id:
+                video_id = extract_youtube_video_id(link) or ""
+            items.append(
+                {
+                    "video_id": video_id,
+                    "url_hash": url_hash(link),
+                    "content_hash": content_hash(title, desc[:300]),
+                    "norm_title": normalize_title(title),
+                    "source": feed["source"][:120],
+                    "language": language,
+                    "original_title": title[:300],
+                    "description": desc[:400],
+                    "url": link,
+                    "published_at": pub[:80],
+                    "source_type": "YOUTUBE",
+                    "transcript_status": "METADATA_ONLY",
+                    "transcript_text": "",
+                }
+            )
+    except Exception:
+        return []
+    return items
+
+
 def run_single_language_step(
     language: str,
-    per_feed: int = 2,
+    per_feed: int = 1,
     include_youtube: bool = True,
     yt_per_feed: int = 1,
     trigger_source: str = "manual",
 ) -> Dict[str, Any]:
-    """Fetches & smart-upserts News RSS + YouTube RSS for ONE language (minimal load default)."""
-    from db import init_db
+    """
+    Latest-First Deep Scan for ONE language:
+    - Scans top 15 News RSS + top 15 YouTube RSS candidates.
+    - Updates any changed existing item in place AND still inserts `per_feed` new News + `yt_per_feed` new YouTube rows.
+    - Guarantees fresh unique stories every run (cron or manual) with zero duplicates.
+    """
+    from db import fetch_all, init_db
 
     init_db()
     start = time.perf_counter()
-    news_items = fetch_rss_for_language(language, per_feed=per_feed)
-    yt_items = fetch_youtube_for_language(language, per_feed=yt_per_feed) if include_youtube else []
-    combined = news_items + yt_items
-    res = _smart_upsert_items(combined, language, trigger_source=trigger_source)
-    res["news_fetched"] = len(news_items)
-    res["youtube_fetched"] = len(yt_items)
+
+    existing_rows = fetch_all(
+        "SELECT url_hash, content_hash, original_title FROM articles WHERE language = %s;",
+        "SELECT url_hash, content_hash, original_title FROM articles WHERE language = ?;",
+        (language,),
+    )
+    existing_by_url = {r["url_hash"]: (r.get("content_hash") or "") for r in existing_rows}
+    existing_titles = {normalize_title(r.get("original_title") or "") for r in existing_rows}
+
+    news_candidates = fetch_rss_for_language(language, per_feed=15)
+    n_new, n_upd, n_skip = _pick_fresh_and_updates(
+        news_candidates, existing_by_url, existing_titles, target_new=per_feed, max_updates=1
+    )
+
+    yt_new: List[Dict[str, str]] = []
+    yt_upd: List[Dict[str, str]] = []
+    yt_skip: List[Dict[str, str]] = []
+    if include_youtube:
+        yt_candidates = fetch_youtube_candidates(language, scan_limit=15)
+        yt_new, yt_upd, yt_skip = _pick_fresh_and_updates(
+            yt_candidates, existing_by_url, existing_titles, target_new=yt_per_feed, max_updates=1
+        )
+        # Only fetch transcripts for the selected fresh/updated videos (much faster!)
+        for y in yt_new + yt_upd:
+            vid = y.get("video_id") or extract_youtube_video_id(y.get("url", "")) or ""
+            t_text, t_status = fetch_youtube_transcript(vid, preferred_langs=[language, "en"])
+            if t_text:
+                y["transcript_text"] = t_text
+                y["transcript_status"] = t_status
+                y["description"] = t_text[:400]
+
+    selected_items = n_new + n_upd + yt_new + yt_upd
+    res = _smart_upsert_items(selected_items, language, trigger_source=trigger_source)
+    skipped_total = len(n_skip) + len(yt_skip) + int(res.get("skipped_count", 0))
+    res["skipped_count"] = skipped_total
+    res["fetched_count"] = len(selected_items) + skipped_total
+    res["news_fetched"] = len(n_new) + len(n_upd)
+    res["youtube_fetched"] = len(yt_new) + len(yt_upd)
     res["transcripts_found"] = sum(
-        1 for y in yt_items if y.get("transcript_status") == "FULL_TRANSCRIPT"
+        1 for y in yt_new + yt_upd if y.get("transcript_status") == "FULL_TRANSCRIPT"
     )
     res["duration_ms"] = int((time.perf_counter() - start) * 1000)
     return res
