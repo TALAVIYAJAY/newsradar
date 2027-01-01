@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useCallback, useEffect, useState } from "react";
+import React, { useCallback, useEffect, useRef, useState } from "react";
 import {
   AlertTriangle,
   BarChart3,
@@ -418,8 +418,10 @@ export default function HomePage() {
   const [streamUrl, setStreamUrl] = useState("");
   const [streamTitle, setStreamTitle] = useState("Live Broadcast Clip");
   const [streamLang, setStreamLang] = useState("en");
-  const [streamDur, setStreamDur] = useState(25);
-  const [streamBusy, setStreamBusy] = useState(false);
+  const [streamRunning, setStreamRunning] = useState(false);
+  const [streamChunks, setStreamChunks] = useState<Array<{ ts: string; text: string }>>([]);
+  const [streamStatus, setStreamStatus] = useState("");
+  const streamStopRef = useRef(false);
   const [webhookBusy, setWebhookBusy] = useState(false);
   const [loading, setLoading] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
@@ -577,35 +579,92 @@ export default function HomePage() {
     }
   };
 
+  const handleStopStream = () => {
+    streamStopRef.current = true;
+    setStreamStatus("Stopping after current 15s chunk...");
+  };
+
   const handleAnalyzeStream = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!streamUrl.trim() || streamBusy) return;
-    setStreamBusy(true);
+    if (streamRunning) {
+      handleStopStream();
+      return;
+    }
+    if (!streamUrl.trim()) return;
+
+    const targetUrl = streamUrl.trim();
+    const targetTitle = streamTitle.trim() || "Live Broadcast Clip";
+    const targetLang = streamLang;
+
+    streamStopRef.current = false;
+    setStreamRunning(true);
+    setStreamChunks([]);
+    setStreamStatus("Starting live capture (15s rolling chunks • max 3 min safety cap)...");
+
+    const collected: Array<{ ts: string; text: string }> = [];
+    const maxChunks = 12; // 12 * 15s = 3 minutes safety cap for free ZeroGPU quota
+
     try {
-      const res = await fetch("/api/py/worker/stream", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          stream_url: streamUrl.trim(),
-          language: streamLang,
-          title: streamTitle.trim() || "Live Broadcast Clip",
-          duration_sec: streamDur,
-        }),
-      });
-      const data = await res.json();
-      if (!res.ok) {
-        flash(data.detail || "Live stream transcription failed.");
-        return;
+      for (let i = 0; i < maxChunks; i++) {
+        if (streamStopRef.current) break;
+        setStreamStatus(`Capturing live chunk #${i + 1} (15s via ffmpeg + TinyASR)...`);
+
+        const res = await fetch("/api/py/worker/stream", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            stream_url: targetUrl,
+            language: targetLang,
+            title: targetTitle,
+            duration_sec: 15,
+          }),
+        });
+        const data = await res.json();
+        if (!res.ok) {
+          setStreamStatus(data.detail || "Stream capture error.");
+          flash(data.detail || "Live stream transcription failed.");
+          break;
+        }
+
+        const rawText = String(data.transcript || "").replace(/^[^\n]*!\s*\n+/i, "").trim();
+        if (rawText) {
+          const ts = new Date().toLocaleTimeString("en-IN", { hour12: false });
+          collected.push({ ts, text: rawText });
+          setStreamChunks([...collected]);
+        }
+
+        if (streamStopRef.current) break;
       }
-      const savedTitle = data?.saved?.title || streamTitle;
-      flash(`Transcribed via TinyASR + ffmpeg & saved "${savedTitle}"!`);
-      setStreamUrl("");
-      setTriggerFilter("worker");
-      await loadAll();
+
+      // Save ONLY the rolling last ~60 seconds (last 2,500 chars) as 1 single row in Neon Postgres
+      if (collected.length > 0) {
+        const rollingText = collected.map((c) => `[${c.ts}] ${c.text}`).join(" ").slice(-2500);
+        setStreamStatus("Saving rolling last ~60s summary to Neon Postgres...");
+        await fetch("/api/py/ingest/transcript", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            title: targetTitle,
+            transcript: rollingText,
+            language: targetLang,
+            source: "Live Stream (ffmpeg + TinyASR)",
+            url: targetUrl,
+          }),
+        });
+        setTriggerFilter("worker");
+        await loadAll();
+        flash(`Stopped — saved rolling last ~60s (${collected.length} chunks) as 1 row.`);
+      }
+      setStreamStatus(
+        collected.length > 0
+          ? `Stopped • ${collected.length} chunks captured • saved latest 60s window.`
+          : "Stopped."
+      );
     } catch {
-      flash("Stream request timed out or failed. Try a shorter duration (15-25s).");
+      setStreamStatus("Stream request interrupted.");
+      flash("Stream request timed out or failed.");
     } finally {
-      setStreamBusy(false);
+      setStreamRunning(false);
     }
   };
 
@@ -848,35 +907,76 @@ export default function HomePage() {
                     </button>
                   </form>
                 ) : (
-                  <form onSubmit={handleAnalyzeStream} className="grid grid-cols-1 sm:grid-cols-12 gap-2">
-                    <input
-                      value={streamUrl}
-                      onChange={(e) => setStreamUrl(e.target.value)}
-                      placeholder="Paste .m3u8 / RTMP / YouTube Live URL..."
-                      className="sm:col-span-5 px-3 py-2 rounded-xl bg-slate-50 border border-slate-200 text-xs text-slate-900 placeholder-slate-400 focus:outline-none focus:border-emerald-500 focus:bg-white"
-                    />
-                    <input
-                      value={streamTitle}
-                      onChange={(e) => setStreamTitle(e.target.value)}
-                      placeholder="Clip title"
-                      className="sm:col-span-2 px-3 py-2 rounded-xl bg-slate-50 border border-slate-200 text-xs text-slate-900 placeholder-slate-400 focus:outline-none focus:border-emerald-500 focus:bg-white"
-                    />
-                    <select value={streamLang} onChange={(e) => setStreamLang(e.target.value)} className="sm:col-span-1 px-2 py-2 rounded-xl bg-slate-50 border border-slate-200 text-xs text-slate-700 focus:outline-none focus:border-emerald-500">
-                      <option value="en">EN</option>
-                      <option value="hi">HI</option>
-                      <option value="ta">TA</option>
-                      <option value="pa">PA</option>
-                    </select>
-                    <select value={streamDur} onChange={(e) => setStreamDur(Number(e.target.value))} className="sm:col-span-1 px-2 py-2 rounded-xl bg-slate-50 border border-slate-200 text-xs text-slate-700 focus:outline-none focus:border-emerald-500">
-                      <option value={15}>15s</option>
-                      <option value={25}>25s</option>
-                      <option value={45}>45s</option>
-                    </select>
-                    <button type="submit" disabled={streamBusy || !streamUrl.trim()} className="sm:col-span-3 inline-flex items-center justify-center gap-1.5 px-3 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold cursor-pointer disabled:opacity-50">
-                      {streamBusy ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Radio className="w-3.5 h-3.5" />}
-                      {streamBusy ? "Capturing..." : "Capture & Transcribe"}
-                    </button>
-                  </form>
+                  <div className="space-y-2.5">
+                    <form onSubmit={handleAnalyzeStream} className="grid grid-cols-1 sm:grid-cols-12 gap-2">
+                      <input
+                        value={streamUrl}
+                        onChange={(e) => setStreamUrl(e.target.value)}
+                        disabled={streamRunning}
+                        placeholder="Paste .m3u8 / RTMP / YouTube Live URL..."
+                        className="sm:col-span-5 px-3 py-2 rounded-xl bg-slate-50 border border-slate-200 text-xs text-slate-900 placeholder-slate-400 focus:outline-none focus:border-emerald-500 focus:bg-white disabled:opacity-60"
+                      />
+                      <input
+                        value={streamTitle}
+                        onChange={(e) => setStreamTitle(e.target.value)}
+                        disabled={streamRunning}
+                        placeholder="Clip title"
+                        className="sm:col-span-3 px-3 py-2 rounded-xl bg-slate-50 border border-slate-200 text-xs text-slate-900 placeholder-slate-400 focus:outline-none focus:border-emerald-500 focus:bg-white disabled:opacity-60"
+                      />
+                      <select
+                        value={streamLang}
+                        onChange={(e) => setStreamLang(e.target.value)}
+                        disabled={streamRunning}
+                        className="sm:col-span-1 px-2 py-2 rounded-xl bg-slate-50 border border-slate-200 text-xs text-slate-700 focus:outline-none focus:border-emerald-500 disabled:opacity-60"
+                      >
+                        <option value="en">EN</option>
+                        <option value="hi">HI</option>
+                        <option value="ta">TA</option>
+                        <option value="pa">PA</option>
+                      </select>
+                      <button
+                        type="submit"
+                        disabled={!streamRunning && !streamUrl.trim()}
+                        className={`sm:col-span-3 inline-flex items-center justify-center gap-1.5 px-3 py-2 rounded-xl text-white text-xs font-semibold cursor-pointer disabled:opacity-50 ${
+                          streamRunning
+                            ? "bg-rose-600 hover:bg-rose-700"
+                            : "bg-emerald-600 hover:bg-emerald-700"
+                        }`}
+                      >
+                        {streamRunning ? (
+                          <>
+                            <X className="w-3.5 h-3.5" /> Stop &amp; Save 60s
+                          </>
+                        ) : (
+                          <>
+                            <Radio className="w-3.5 h-3.5" /> Start Live
+                          </>
+                        )}
+                      </button>
+                    </form>
+
+                    {(streamStatus || streamChunks.length > 0) && (
+                      <div className="rounded-xl bg-emerald-50/60 border border-emerald-200 p-3 space-y-2">
+                        <div className="flex items-center justify-between gap-2 text-[11px] font-medium text-emerald-800">
+                          <span className="inline-flex items-center gap-1.5">
+                            {streamRunning && <span className="w-2 h-2 rounded-full bg-rose-500 animate-pulse" />}
+                            {streamStatus}
+                          </span>
+                          <span className="font-mono text-emerald-700">{streamChunks.length} chunk(s)</span>
+                        </div>
+                        {streamChunks.length > 0 && (
+                          <div className="max-h-40 overflow-y-auto space-y-1.5 text-xs text-slate-800 bg-white/80 rounded-lg border border-emerald-100 p-2.5">
+                            {streamChunks.map((c, idx) => (
+                              <p key={idx} className="leading-relaxed">
+                                <span className="font-mono text-[10px] text-emerald-700 mr-1.5">[{c.ts}]</span>
+                                {c.text}
+                              </p>
+                            ))}
+                          </div>
+                        )}
+                      </div>
+                    )}
+                  </div>
                 )}
               </div>
 
