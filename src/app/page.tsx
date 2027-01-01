@@ -604,6 +604,7 @@ export default function HomePage() {
     const collected: Array<{ ts: string; text: string }> = [];
     const maxChunks = 12; // 12 * 15s = 3 minutes safety cap for free ZeroGPU quota
 
+    let hadError = false;
     try {
       for (let i = 0; i < maxChunks; i++) {
         if (streamStopRef.current) break;
@@ -621,8 +622,14 @@ export default function HomePage() {
         });
         const data = await res.json();
         if (!res.ok) {
-          setStreamStatus(data.detail || "Stream capture error.");
-          flash(data.detail || "Live stream transcription failed.");
+          hadError = true;
+          const errMsg = data.detail || "Stream capture error.";
+          setStreamStatus(
+            errMsg.toLowerCase().includes("cookies")
+              ? "YouTube blocks cloud IPs on yt-dlp. Use a direct .m3u8/MP3 stream URL here, or use the YouTube URL tab!"
+              : errMsg
+          );
+          flash(errMsg);
           break;
         }
 
@@ -655,11 +662,13 @@ export default function HomePage() {
         await loadAll();
         flash(`Stopped — saved rolling last ~60s (${collected.length} chunks) as 1 row.`);
       }
-      setStreamStatus(
-        collected.length > 0
-          ? `Stopped • ${collected.length} chunks captured • saved latest 60s window.`
-          : "Stopped."
-      );
+      if (!hadError) {
+        setStreamStatus(
+          collected.length > 0
+            ? `Stopped • ${collected.length} chunks captured • saved latest 60s window.`
+            : "Stopped."
+        );
+      }
     } catch {
       setStreamStatus("Stream request interrupted.");
       flash("Stream request timed out or failed.");
@@ -913,7 +922,7 @@ export default function HomePage() {
                         value={streamUrl}
                         onChange={(e) => setStreamUrl(e.target.value)}
                         disabled={streamRunning}
-                        placeholder="Paste .m3u8 / RTMP / YouTube Live URL..."
+                        placeholder="Paste direct .m3u8 / HLS / MP3 stream URL (YouTube: use YouTube URL tab)"
                         className="sm:col-span-5 px-3 py-2 rounded-xl bg-slate-50 border border-slate-200 text-xs text-slate-900 placeholder-slate-400 focus:outline-none focus:border-emerald-500 focus:bg-white disabled:opacity-60"
                       />
                       <input
