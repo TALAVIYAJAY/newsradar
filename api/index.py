@@ -86,6 +86,14 @@ class AnalyzeYouTubeRequest(BaseModel):
     language: str = Field(default="en", pattern=r"^(en|hi|ta|pa)$")
 
 
+class TranscriptIngestRequest(BaseModel):
+    title: str = Field(..., min_length=2, max_length=300)
+    transcript: str = Field(..., min_length=2, max_length=10000)
+    language: str = Field(default="en", pattern=r"^(en|hi|ta|pa)$")
+    source: str = Field(default="TinyASR Worker", max_length=120)
+    url: Optional[str] = Field(default=None, max_length=500)
+
+
 class TestWebhookRequest(BaseModel):
     target_url: Optional[str] = Field(default=None, max_length=400)
 
@@ -230,6 +238,48 @@ def youtube_analyze(payload: AnalyzeYouTubeRequest):
         return analyze_single_youtube_url(url=payload.url, language=payload.language)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
+
+
+@app.post("/api/py/ingest/transcript")
+def ingest_worker_transcript(payload: TranscriptIngestRequest):
+    """
+    Receives audio/live-stream transcripts from the Docker ffmpeg + TinyASR worker
+    (Hugging Face Spaces / Azure Container Apps / local), enriches with Gemini,
+    and saves into Neon Postgres/SQLite with trigger_source='worker'.
+    """
+    from ingestor import _smart_upsert_items, analyze_items_with_gemini, content_hash, normalize_title, url_hash
+
+    init_db()
+    clean_url = (payload.url or "").strip() or f"worker://tinyasr/{url_hash(payload.title + payload.transcript[:80])}"
+    transcript_capped = payload.transcript.strip()[:2500]
+    item = {
+        "url_hash": url_hash(clean_url),
+        "content_hash": content_hash(payload.title, transcript_capped[:300]),
+        "norm_title": normalize_title(payload.title),
+        "source": payload.source[:120],
+        "language": payload.language,
+        "original_title": payload.title[:300],
+        "description": transcript_capped[:400],
+        "url": clean_url,
+        "published_at": "",
+        "source_type": "AUDIO_STREAM",
+        "transcript_status": "FULL_TRANSCRIPT",
+        "transcript_text": transcript_capped,
+    }
+    res = _smart_upsert_items([item], payload.language, trigger_source="worker")
+    enriched = res["enriched_items"][0] if res.get("enriched_items") else analyze_items_with_gemini([item])[0]
+    return {
+        "status": "SAVED",
+        "trigger_source": "worker",
+        "source_type": "AUDIO_STREAM",
+        "title": enriched["english_title"],
+        "summary": enriched["summary"],
+        "urgency": enriched["urgency"],
+        "department": enriched["department"],
+        "location": enriched.get("location", "India"),
+        "transcript_chars": len(transcript_capped),
+        "action": "NEW" if res["new_count"] else ("UPDATED" if res["updated_count"] else "UNCHANGED"),
+    }
 
 
 @app.get("/api/py/articles")

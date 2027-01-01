@@ -172,18 +172,21 @@ const LANG_LABEL: Record<string, string> = {
 const SOURCE_TYPE_LABEL: Record<string, string> = {
   NEWS_RSS: "News RSS",
   YOUTUBE: "YouTube",
+  AUDIO_STREAM: "Audio/Stream",
 };
 
 const TRIGGER_LABEL: Record<string, string> = {
   cron: "Cron",
   manual: "Manual",
   url: "URL",
+  worker: "Worker",
 };
 
 const TRIGGER_BADGE: Record<string, string> = {
   cron: "bg-indigo-50 text-indigo-700 border-indigo-200",
   manual: "bg-sky-50 text-sky-700 border-sky-200",
   url: "bg-violet-50 text-violet-700 border-violet-200",
+  worker: "bg-emerald-50 text-emerald-700 border-emerald-200",
 };
 
 const URGENCY_BADGE: Record<string, string> = {
@@ -852,12 +855,14 @@ export default function HomePage() {
                     <option value="">All Types</option>
                     <option value="NEWS_RSS">News RSS</option>
                     <option value="YOUTUBE">YouTube</option>
+                    <option value="AUDIO_STREAM">Audio/Stream</option>
                   </select>
                   <select value={triggerFilter} onChange={(e) => setTriggerFilter(e.target.value)} className="sm:col-span-2 px-3 py-2 rounded-xl bg-slate-50 border border-slate-200 text-xs text-slate-700 focus:outline-none focus:border-blue-500">
                     <option value="">All Triggers</option>
                     <option value="cron">Cron</option>
                     <option value="manual">Manual</option>
                     <option value="url">YouTube URL</option>
+                    <option value="worker">Worker (TinyASR)</option>
                   </select>
                   <select value={urgencyFilter} onChange={(e) => setUrgencyFilter(e.target.value)} className="sm:col-span-2 px-3 py-2 rounded-xl bg-slate-50 border border-slate-200 text-xs text-slate-700 focus:outline-none focus:border-blue-500">
                     <option value="">All Urgencies</option>
