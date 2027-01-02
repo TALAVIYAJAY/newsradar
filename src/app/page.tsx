@@ -425,6 +425,7 @@ export default function HomePage() {
   const [streamChunks, setStreamChunks] = useState<Array<{ ts: string; text: string }>>([]);
   const [streamStatus, setStreamStatus] = useState("");
   const streamWsRef = useRef<WebSocket | null>(null);
+  const streamBoxRef = useRef<HTMLDivElement | null>(null);
   const [webhookBusy, setWebhookBusy] = useState(false);
   const [loading, setLoading] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
@@ -475,6 +476,12 @@ export default function HomePage() {
   useEffect(() => {
     loadAll();
   }, [loadAll]);
+
+  useEffect(() => {
+    if (streamBoxRef.current) {
+      streamBoxRef.current.scrollTop = streamBoxRef.current.scrollHeight;
+    }
+  }, [streamChunks]);
 
   const handleFetchLiveNow = async () => {
     if (progress.running) return;
@@ -958,7 +965,10 @@ export default function HomePage() {
                           <span className="font-mono text-emerald-700">{streamChunks.length} chunk(s)</span>
                         </div>
                         {streamChunks.length > 0 && (
-                          <div className="max-h-40 overflow-y-auto space-y-1.5 text-xs text-slate-800 bg-white/80 rounded-lg border border-emerald-100 p-2.5">
+                          <div
+                            ref={streamBoxRef}
+                            className="max-h-40 overflow-y-auto scroll-smooth space-y-1.5 text-xs text-slate-800 bg-white/80 rounded-lg border border-emerald-100 p-2.5"
+                          >
                             {streamChunks.map((c, idx) => (
                               <p key={idx} className="leading-relaxed">
                                 <span className="font-mono text-[10px] text-emerald-700 mr-1.5">[{c.ts}]</span>
