@@ -16,6 +16,7 @@ import asyncio
 import json
 import os
 import queue
+import re
 import subprocess
 import tempfile
 import threading
@@ -221,8 +222,8 @@ async def ws_live_stream(ws: WebSocket):
         stop_task = asyncio.create_task(listen_for_stop())
 
         # Producer-consumer background pipe so ffmpeg NEVER stalls waiting for TinyASR!
-        chunk_q: "queue.Queue[Optional[bytes]]" = queue.Queue(maxsize=12)
-        chunk_bytes = 16000 * 2 * 8  # Exact 8 seconds of 16 kHz mono 16-bit PCM
+        chunk_q: "queue.Queue[Optional[bytes]]" = queue.Queue(maxsize=24)
+        chunk_bytes = 16000 * 2 * 4  # Exact 4 seconds of 16 kHz mono 16-bit PCM
 
         ff_proc = subprocess.Popen(
             [
@@ -308,10 +309,12 @@ async def ws_live_stream(ws: WebSocket):
             wav_path = _write_temp_wav(pcm_bytes)
             try:
                 result = await asyncio.to_thread(model.transcribe, wav_path, language=active_lang)
-                text = (getattr(result, "text", "") or "").strip()
-                if text:
-                    committed_lines.append(text)
-                    await ws.send_json({"type": "commit", "text": text, "chunk": chunk_idx})
+                raw_text = (getattr(result, "text", "") or "").strip()
+                if raw_text:
+                    sentences = [s.strip() for s in re.split(r"(?<=[.!?।])\s+", raw_text) if s.strip()]
+                    for sent in sentences:
+                        committed_lines.append(sent)
+                        await ws.send_json({"type": "commit", "text": sent, "chunk": chunk_idx})
             finally:
                 if os.path.exists(wav_path):
                     os.remove(wav_path)
