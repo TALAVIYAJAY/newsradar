@@ -117,6 +117,14 @@ interface WebhookLog {
   created_at: string;
 }
 
+interface WorkerStats {
+  total_sessions: number;
+  total_chars: number;
+  by_language: Record<string, number>;
+  last_session_at: string | null;
+  last_source: string | null;
+}
+
 interface Stats {
   total_articles: number;
   open_alerts: number;
@@ -129,6 +137,7 @@ interface Stats {
   by_trigger?: Record<string, number>;
   by_location?: Record<string, number>;
   by_domain?: Record<string, number>;
+  worker_stats?: WorkerStats;
   storage?: StorageInfo;
   recent_runs?: IngestionRun[];
   last_run: IngestionRun | null;
@@ -415,6 +424,30 @@ export default function HomePage() {
   const [selectedArticle, setSelectedArticle] = useState<Article | null>(null);
 
   const [inputMode, setInputMode] = useState<"youtube" | "stream">("youtube");
+  const [workerHealth, setWorkerHealth] = useState<"idle" | "checking" | "online" | "sleeping">("idle");
+
+  // Lazy health check: ONLY runs when the user switches to the Live Stream tab
+  // so normal page visits never accidentally wake Azure Container Apps from scale-to-zero.
+  useEffect(() => {
+    if (inputMode !== "stream") return;
+    let cancelled = false;
+    const ctrl = new AbortController();
+    const timer = window.setTimeout(() => ctrl.abort(), 8000);
+    setWorkerHealth("checking");
+    fetch(`${WORKER_URL}/health`, { signal: ctrl.signal })
+      .then((r) => {
+        if (!cancelled) setWorkerHealth(r.ok ? "online" : "sleeping");
+      })
+      .catch(() => {
+        if (!cancelled) setWorkerHealth("sleeping");
+      })
+      .finally(() => window.clearTimeout(timer));
+    return () => {
+      cancelled = true;
+      ctrl.abort();
+      window.clearTimeout(timer);
+    };
+  }, [inputMode]);
   const [ytUrl, setYtUrl] = useState("");
   const [ytLang, setYtLang] = useState("en");
   const [ytBusy, setYtBusy] = useState(false);
@@ -926,14 +959,43 @@ export default function HomePage() {
                       <Radio className="w-3.5 h-3.5" /> Live Stream (TinyASR)
                     </button>
                   </div>
-                  <a
-                    href={WORKER_URL}
-                    target="_blank"
-                    rel="noreferrer"
-                    className="inline-flex items-center gap-1 text-[11px] font-medium text-blue-600 hover:text-blue-800 px-1"
-                  >
-                    Open Worker / Upload File <ExternalLink className="w-3 h-3" />
-                  </a>
+                  <div className="flex items-center gap-2">
+                    {inputMode === "stream" && (
+                      <span
+                        className={`inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-[11px] font-semibold border ${
+                          workerHealth === "online"
+                            ? "bg-emerald-50 text-emerald-700 border-emerald-200"
+                            : workerHealth === "checking"
+                            ? "bg-blue-50 text-blue-700 border-blue-200"
+                            : "bg-slate-100 text-slate-600 border-slate-200"
+                        }`}
+                        title="Checked lazily only on the Live Stream tab to avoid waking Azure from scale-to-zero"
+                      >
+                        <span
+                          className={`w-1.5 h-1.5 rounded-full ${
+                            workerHealth === "online"
+                              ? "bg-emerald-500"
+                              : workerHealth === "checking"
+                              ? "bg-blue-500 animate-pulse"
+                              : "bg-slate-400"
+                          }`}
+                        />
+                        {workerHealth === "online"
+                          ? "Worker Online"
+                          : workerHealth === "checking"
+                          ? "Checking..."
+                          : "Sleeping (wakes on start)"}
+                      </span>
+                    )}
+                    <a
+                      href={WORKER_URL}
+                      target="_blank"
+                      rel="noreferrer"
+                      className="inline-flex items-center gap-1 text-[11px] font-medium text-blue-600 hover:text-blue-800 px-1"
+                    >
+                      Open Worker / Upload File <ExternalLink className="w-3 h-3" />
+                    </a>
+                  </div>
                 </div>
 
                 {inputMode === "youtube" ? (
@@ -1438,6 +1500,60 @@ export default function HomePage() {
               </div>
 
               <RunEfficiencyChart runs={stats?.recent_runs || []} />
+
+              <div className="rounded-3xl border border-emerald-100 bg-white/90 p-5 shadow-sm space-y-4">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex items-center gap-2">
+                    <div className="w-8 h-8 rounded-xl bg-emerald-50 border border-emerald-200 flex items-center justify-center">
+                      <Radio className="w-4 h-4 text-emerald-600" />
+                    </div>
+                    <div>
+                      <h3 className="text-sm font-semibold text-slate-900">Live Worker Activity (Azure TinyASR)</h3>
+                      <p className="text-[11px] text-slate-500">Tracked from Postgres — zero Azure secrets stored in Vercel</p>
+                    </div>
+                  </div>
+                  <a
+                    href="https://portal.azure.com"
+                    target="_blank"
+                    rel="noreferrer"
+                    className="inline-flex items-center gap-1 text-[11px] font-semibold text-blue-600 hover:text-blue-800 px-2.5 py-1 rounded-lg bg-blue-50 border border-blue-100"
+                  >
+                    Azure Metrics & Cost <ExternalLink className="w-3 h-3" />
+                  </a>
+                </div>
+                <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
+                  <div className="rounded-2xl bg-slate-50/90 border border-slate-100 p-3.5">
+                    <p className="text-xl font-bold font-mono text-slate-900">{stats?.worker_stats?.total_sessions ?? 0}</p>
+                    <p className="text-[11px] text-slate-500 mt-0.5">Live Sessions Saved</p>
+                  </div>
+                  <div className="rounded-2xl bg-slate-50/90 border border-slate-100 p-3.5">
+                    <p className="text-xl font-bold font-mono text-emerald-600">
+                      {(stats?.worker_stats?.total_chars ?? 0).toLocaleString()}
+                    </p>
+                    <p className="text-[11px] text-slate-500 mt-0.5">Transcript Chars Captured</p>
+                  </div>
+                  <div className="rounded-2xl bg-slate-50/90 border border-slate-100 p-3.5">
+                    <p className="text-sm font-semibold text-slate-900 truncate">
+                      {Object.entries(stats?.worker_stats?.by_language || {}).length > 0
+                        ? Object.entries(stats?.worker_stats?.by_language || {})
+                            .map(([k, v]) => `${k.toUpperCase()} (${v})`)
+                            .join(", ")
+                        : "—"}
+                    </p>
+                    <p className="text-[11px] text-slate-500 mt-1">Languages Captured</p>
+                  </div>
+                  <div className="rounded-2xl bg-slate-50/90 border border-slate-100 p-3.5">
+                    <p className="text-xs font-semibold text-slate-900 truncate">
+                      {stats?.worker_stats?.last_session_at
+                        ? fmtTime(stats.worker_stats.last_session_at)
+                        : "No live sessions yet"}
+                    </p>
+                    <p className="text-[11px] text-slate-500 mt-1 truncate">
+                      {stats?.worker_stats?.last_source || "Last Live Stream"}
+                    </p>
+                  </div>
+                </div>
+              </div>
 
               <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-5">
                 <BarCard title="Top Domains" data={stats?.by_domain || {}} barColor="bg-blue-600" />

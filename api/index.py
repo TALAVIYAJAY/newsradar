@@ -529,8 +529,8 @@ def list_webhook_logs():
 @app.get("/api/py/stats")
 def get_stats():
     rows = fetch_all(
-        "SELECT language, sentiment, urgency, department, alert_status, source_type, trigger_source, location, url, source FROM articles;",
-        "SELECT language, sentiment, urgency, department, alert_status, source_type, trigger_source, location, url, source FROM articles;",
+        "SELECT language, sentiment, urgency, department, alert_status, source_type, trigger_source, location, url, source, transcript_text, updated_at FROM articles;",
+        "SELECT language, sentiment, urgency, department, alert_status, source_type, trigger_source, location, url, source, transcript_text, updated_at FROM articles;",
     )
     runs = fetch_all(
         """
@@ -556,6 +556,15 @@ def get_stats():
     by_trigger = dict(Counter((r.get("trigger_source") or "cron").lower() for r in rows))
     by_location = dict(Counter(r.get("location") or "India" for r in rows))
     by_domain = dict(Counter(extract_domain(r.get("url") or "") for r in rows).most_common(8))
+    worker_rows = [r for r in rows if (r.get("trigger_source") or "").lower() == "worker"]
+    worker_rows_sorted = sorted(worker_rows, key=lambda r: str(r.get("updated_at") or ""), reverse=True)
+    worker_stats = {
+        "total_sessions": len(worker_rows),
+        "total_chars": sum(len(r.get("transcript_text") or "") for r in worker_rows),
+        "by_language": dict(Counter(r.get("language") or "en" for r in worker_rows)),
+        "last_session_at": worker_rows_sorted[0].get("updated_at") if worker_rows_sorted else None,
+        "last_source": worker_rows_sorted[0].get("source") if worker_rows_sorted else None,
+    }
     total_fetched = sum(int(r.get("fetched_count") or 0) for r in runs)
     total_skipped = sum(int(r.get("skipped_count") or 0) for r in runs)
     duplicate_rate_pct = round((total_skipped / total_fetched) * 100) if total_fetched > 0 else 0
@@ -576,6 +585,7 @@ def get_stats():
         "by_trigger": by_trigger,
         "by_location": by_location,
         "by_domain": by_domain,
+        "worker_stats": worker_stats,
         "storage": get_storage_counts(),
         "recent_runs": list(reversed(runs)),
         "last_run": runs[0] if runs else None,
