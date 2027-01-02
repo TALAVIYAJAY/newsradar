@@ -472,9 +472,7 @@ export default function HomePage() {
   const [ytLang, setYtLang] = useState("en");
   const [ytBusy, setYtBusy] = useState(false);
   const [streamUrl, setStreamUrl] = useState("");
-  const [streamTitle, setStreamTitle] = useState("Live Broadcast Clip");
   const [streamLang, setStreamLang] = useState("auto");
-  const [streamDelaySec, setStreamDelaySec] = useState(0);
   const [streamRunning, setStreamRunning] = useState(false);
   const [streamChunks, setStreamChunks] = useState<Array<{ ts: string; text: string }>>([]);
   const [streamStatus, setStreamStatus] = useState("");
@@ -484,7 +482,6 @@ export default function HomePage() {
   const streamBoxRef = useRef<HTMLDivElement | null>(null);
   const countdownTimerRef = useRef<number | null>(null);
   const firstCaptionSeenRef = useRef(false);
-  const delayTimersRef = useRef<number[]>([]);
   const [webhookBusy, setWebhookBusy] = useState(false);
   const [loading, setLoading] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
@@ -691,11 +688,10 @@ export default function HomePage() {
     if (!streamUrl.trim()) return;
 
     const targetUrl = streamUrl.trim();
-    const targetTitle = streamTitle.trim() || "Live Broadcast Clip";
+    const matchedPreset = SAMPLE_STREAM_PRESETS.find((p) => p.url === targetUrl);
+    const targetTitle = matchedPreset?.title || "Live Broadcast Stream";
     const targetLang = streamLang;
 
-    delayTimersRef.current.forEach((t) => window.clearTimeout(t));
-    delayTimersRef.current = [];
     stopCountdown();
     firstCaptionSeenRef.current = false;
     setStreamRunning(true);
@@ -720,17 +716,9 @@ export default function HomePage() {
             setStreamStatus(`LIVE: ${String(msg.text || "").slice(0, 90)}`);
           } else if (msg.type === "commit") {
             const text = String(msg.text || "");
-            const emit = () => {
-              startCountdownIfNeeded();
-              const ts = new Date().toLocaleTimeString("en-IN", { hour12: false });
-              setStreamChunks((prev) => [...prev, { ts, text }]);
-            };
-            if (streamDelaySec > 0) {
-              const tid = window.setTimeout(emit, streamDelaySec * 1000);
-              delayTimersRef.current.push(tid);
-            } else {
-              emit();
-            }
+            startCountdownIfNeeded();
+            const ts = new Date().toLocaleTimeString("en-IN", { hour12: false });
+            setStreamChunks((prev) => [...prev, { ts, text }]);
           } else if (msg.type === "saved") {
             stopCountdown();
             const isAuto = Boolean(msg.auto_stopped);
@@ -1047,26 +1035,19 @@ export default function HomePage() {
                   </div>
                 ) : (
                   <div className="space-y-2.5">
-                    <form onSubmit={handleAnalyzeStream} className="grid grid-cols-1 sm:grid-cols-12 gap-2">
+                    <form onSubmit={handleAnalyzeStream} className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2">
                       <input
                         value={streamUrl}
                         onChange={(e) => setStreamUrl(e.target.value)}
                         disabled={streamRunning}
                         placeholder="Paste direct .m3u8 / HLS / MP3 stream URL (YouTube: use YouTube URL tab)"
-                        className="sm:col-span-5 px-3 py-2 rounded-xl bg-slate-50 border border-slate-200 text-xs text-slate-900 placeholder-slate-400 focus:outline-none focus:border-emerald-500 focus:bg-white disabled:opacity-60"
-                      />
-                      <input
-                        value={streamTitle}
-                        onChange={(e) => setStreamTitle(e.target.value)}
-                        disabled={streamRunning}
-                        placeholder="Clip title"
-                        className="sm:col-span-2 px-3 py-2 rounded-xl bg-slate-50 border border-slate-200 text-xs text-slate-900 placeholder-slate-400 focus:outline-none focus:border-emerald-500 focus:bg-white disabled:opacity-60"
+                        className="flex-1 px-3 py-2 rounded-xl bg-slate-50 border border-slate-200 text-xs text-slate-900 placeholder-slate-400 focus:outline-none focus:border-emerald-500 focus:bg-white disabled:opacity-60"
                       />
                       <select
                         value={streamLang}
                         onChange={(e) => setStreamLang(e.target.value)}
                         disabled={streamRunning}
-                        className="sm:col-span-1 px-2 py-2 rounded-xl bg-slate-50 border border-slate-200 text-xs text-slate-700 focus:outline-none focus:border-emerald-500 disabled:opacity-60"
+                        className="px-2.5 py-2 rounded-xl bg-slate-50 border border-slate-200 text-xs text-slate-700 focus:outline-none focus:border-emerald-500 disabled:opacity-60"
                       >
                         <option value="auto">Auto</option>
                         <option value="en">EN</option>
@@ -1074,22 +1055,10 @@ export default function HomePage() {
                         <option value="ta">TA</option>
                         <option value="pa">PA</option>
                       </select>
-                      <select
-                        value={streamDelaySec}
-                        onChange={(e) => setStreamDelaySec(Number(e.target.value))}
-                        disabled={streamRunning}
-                        title="Caption display delay to sync with buffered VLC/browser video"
-                        className="sm:col-span-1 px-2 py-2 rounded-xl bg-slate-50 border border-slate-200 text-xs text-slate-700 focus:outline-none focus:border-emerald-500 disabled:opacity-60"
-                      >
-                        <option value={0}>0s</option>
-                        <option value={10}>10s</option>
-                        <option value={15}>15s</option>
-                        <option value={20}>20s</option>
-                      </select>
                       <button
                         type="submit"
                         disabled={!streamRunning && !streamUrl.trim()}
-                        className={`sm:col-span-3 inline-flex items-center justify-center gap-1.5 px-3 py-2 rounded-xl text-white text-xs font-semibold cursor-pointer disabled:opacity-50 ${
+                        className={`inline-flex items-center justify-center gap-1.5 px-4 py-2 rounded-xl text-white text-xs font-semibold cursor-pointer disabled:opacity-50 shrink-0 ${
                           streamRunning
                             ? "bg-rose-600 hover:bg-rose-700"
                             : "bg-emerald-600 hover:bg-emerald-700"
@@ -1116,7 +1085,6 @@ export default function HomePage() {
                             type="button"
                             onClick={() => {
                               setStreamUrl(p.url);
-                              setStreamTitle(p.title);
                               setStreamLang(p.lang);
                             }}
                             className="px-2 py-0.5 rounded-full bg-emerald-50 hover:bg-emerald-100 text-emerald-700 border border-emerald-200 font-medium cursor-pointer transition"
