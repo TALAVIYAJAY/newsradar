@@ -421,12 +421,14 @@ export default function HomePage() {
   const [streamUrl, setStreamUrl] = useState("");
   const [streamTitle, setStreamTitle] = useState("Live Broadcast Clip");
   const [streamLang, setStreamLang] = useState("auto");
+  const [streamDelaySec, setStreamDelaySec] = useState(0);
   const [streamRunning, setStreamRunning] = useState(false);
   const [streamChunks, setStreamChunks] = useState<Array<{ ts: string; text: string }>>([]);
   const [streamStatus, setStreamStatus] = useState("");
   const [streamDoneNote, setStreamDoneNote] = useState<{ kind: "auto" | "manual"; text: string } | null>(null);
   const streamWsRef = useRef<WebSocket | null>(null);
   const streamBoxRef = useRef<HTMLDivElement | null>(null);
+  const delayTimersRef = useRef<number[]>([]);
   const [webhookBusy, setWebhookBusy] = useState(false);
   const [loading, setLoading] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
@@ -612,6 +614,8 @@ export default function HomePage() {
     const targetTitle = streamTitle.trim() || "Live Broadcast Clip";
     const targetLang = streamLang;
 
+    delayTimersRef.current.forEach((t) => window.clearTimeout(t));
+    delayTimersRef.current = [];
     setStreamRunning(true);
     setStreamChunks([]);
     setStreamDoneNote(null);
@@ -633,8 +637,17 @@ export default function HomePage() {
           } else if (msg.type === "partial") {
             setStreamStatus(`LIVE: ${String(msg.text || "").slice(0, 90)}`);
           } else if (msg.type === "commit") {
-            const ts = new Date().toLocaleTimeString("en-IN", { hour12: false });
-            setStreamChunks((prev) => [...prev, { ts, text: String(msg.text || "") }]);
+            const text = String(msg.text || "");
+            const emit = () => {
+              const ts = new Date().toLocaleTimeString("en-IN", { hour12: false });
+              setStreamChunks((prev) => [...prev, { ts, text }]);
+            };
+            if (streamDelaySec > 0) {
+              const tid = window.setTimeout(emit, streamDelaySec * 1000);
+              delayTimersRef.current.push(tid);
+            } else {
+              emit();
+            }
           } else if (msg.type === "saved") {
             const isAuto = Boolean(msg.auto_stopped);
             const doneMsg = isAuto
@@ -924,7 +937,7 @@ export default function HomePage() {
                         onChange={(e) => setStreamTitle(e.target.value)}
                         disabled={streamRunning}
                         placeholder="Clip title"
-                        className="sm:col-span-3 px-3 py-2 rounded-xl bg-slate-50 border border-slate-200 text-xs text-slate-900 placeholder-slate-400 focus:outline-none focus:border-emerald-500 focus:bg-white disabled:opacity-60"
+                        className="sm:col-span-2 px-3 py-2 rounded-xl bg-slate-50 border border-slate-200 text-xs text-slate-900 placeholder-slate-400 focus:outline-none focus:border-emerald-500 focus:bg-white disabled:opacity-60"
                       />
                       <select
                         value={streamLang}
@@ -937,6 +950,18 @@ export default function HomePage() {
                         <option value="hi">HI</option>
                         <option value="ta">TA</option>
                         <option value="pa">PA</option>
+                      </select>
+                      <select
+                        value={streamDelaySec}
+                        onChange={(e) => setStreamDelaySec(Number(e.target.value))}
+                        disabled={streamRunning}
+                        title="Caption display delay to sync with buffered VLC/browser video"
+                        className="sm:col-span-1 px-2 py-2 rounded-xl bg-slate-50 border border-slate-200 text-xs text-slate-700 focus:outline-none focus:border-emerald-500 disabled:opacity-60"
+                      >
+                        <option value={0}>0s</option>
+                        <option value={10}>10s</option>
+                        <option value={15}>15s</option>
+                        <option value={20}>20s</option>
                       </select>
                       <button
                         type="submit"

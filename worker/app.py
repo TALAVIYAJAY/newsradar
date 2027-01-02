@@ -168,6 +168,31 @@ async def transcribe_file(
             raise HTTPException(status_code=500, detail=str(exc))
 
 
+def _norm_word(w: str) -> str:
+    return re.sub(r"[^\w']+", "", (w or "").lower())
+
+
+def _dedupe_overlap_words(prev_words: List[str], new_text: str, max_check: int = 16) -> str:
+    """
+    Removes words at the start of `new_text` that already appeared at the end of
+    `prev_words` (from the 1.5s sliding audio overlap). Preserves complete words
+    spoken across chunk boundaries with zero duplication.
+    """
+    new_words = (new_text or "").split()
+    if not prev_words or not new_words:
+        return (new_text or "").strip()
+
+    tail = [_norm_word(w) for w in prev_words[-max_check:]]
+    head = [_norm_word(w) for w in new_words[:max_check]]
+    best = 0
+    upper = min(len(tail), len(head))
+    for k in range(upper, 0, -1):
+        if tail[-k:] == head[:k] and any(tail[-k:]):
+            best = k
+            break
+    return " ".join(new_words[best:]).strip()
+
+
 def _extract_event_info(ev) -> tuple[str, str]:
     """Normalizes TinyASR streaming event objects into (kind, text)."""
     kind = type(ev).__name__.lower()
@@ -223,14 +248,16 @@ async def ws_live_stream(ws: WebSocket):
 
         stop_task = asyncio.create_task(listen_for_stop())
 
-        # Producer-consumer background pipe with silence/pause-based splitting (VAD-style).
-        # Cuts ONLY when the speaker pauses (~0.4s quiet) between 3.5s and 12s -> zero mid-word cuts!
+        # Producer-consumer background pipe with 1.5s SLIDING OVERLAP + pause-based splitting.
+        # Keeps the last 1.5s of audio prepended to the next chunk so words at boundaries
+        # (like "of the war") are heard completely intact, then strips duplicate overlap words.
         chunk_q: "queue.Queue[Optional[bytes]]" = queue.Queue(maxsize=16)
         frame_samples = 3200  # 0.2s at 16 kHz mono
         frame_bytes = frame_samples * 2  # 16-bit PCM
-        min_bytes = 16000 * 2 * 3.5   # Wait at least 3.5s before splitting
-        max_bytes = 16000 * 2 * 12    # Force flush at 12s max (continuous fast speaker)
-        silence_frames_needed = 2     # 0.4s of quiet triggers clean boundary
+        overlap_bytes = int(16000 * 2 * 1.5)  # 1.5s audio overlap
+        min_bytes = 16000 * 2 * 6             # Wait >= 6s (ignores short breaths)
+        max_bytes = 16000 * 2 * 12            # Force flush at 12s max
+        silence_frames_needed = 3             # 0.6s of quiet triggers clean boundary
 
         ff_proc = subprocess.Popen(
             [
@@ -255,6 +282,7 @@ async def ws_live_stream(ws: WebSocket):
 
         def _reader_thread():
             noise_floor = 0.012
+            prev_tail = b""
             try:
                 buf = bytearray()
                 quiet_streak = 0
@@ -264,12 +292,10 @@ async def ws_live_stream(ws: WebSocket):
                         break
                     buf.extend(piece)
 
-                    # Compute RMS loudness (pure numpy, microseconds on CPU)
                     if len(piece) >= 4:
                         aligned = piece[: len(piece) - (len(piece) % 2)]
                         pcm = np.frombuffer(aligned, dtype=np.int16).astype(np.float32) / 32768.0
                         rms = float(np.sqrt(np.mean(pcm * pcm))) if pcm.size else 0.0
-                        # Adaptive noise floor handles loud studio music vs quiet anchors
                         if rms < noise_floor * 1.5:
                             noise_floor = max(0.004, noise_floor * 0.96 + rms * 0.04)
                         is_quiet = rms < max(0.010, noise_floor * 1.8)
@@ -285,12 +311,14 @@ async def ws_live_stream(ws: WebSocket):
                         len(buf) >= max_bytes
                     )
                     if should_cut:
-                        _enqueue(bytes(buf))
+                        raw = bytes(buf)
+                        _enqueue(prev_tail + raw)
+                        prev_tail = raw[-overlap_bytes:]
                         buf.clear()
                         quiet_streak = 0
 
                 if len(buf) >= 16000 * 2:  # flush trailing >= 1s audio
-                    _enqueue(bytes(buf))
+                    _enqueue(prev_tail + bytes(buf))
             finally:
                 chunk_q.put(None)
 
@@ -325,10 +353,11 @@ async def ws_live_stream(ws: WebSocket):
 
         await ws.send_json({"type": "status", "text": f"Loading TinyASR ({active_lang.upper()})..."})
         model = await asyncio.to_thread(_get_model, active_lang)
-        await ws.send_json({"type": "status", "text": f"LIVE ({active_lang.upper()} • pause-split ffmpeg -> TinyASR)"})
+        await ws.send_json({"type": "status", "text": f"LIVE ({active_lang.upper()} • 1.5s overlap + pause-split)"})
 
         chunk_idx = 0
         pending: Optional[bytes] = first_chunk
+        recent_words: List[str] = []
         stream_started_at = time.monotonic()
         auto_stopped = False
         while not stop_event.is_set():
@@ -354,8 +383,11 @@ async def ws_live_stream(ws: WebSocket):
             try:
                 result = await asyncio.to_thread(model.transcribe, wav_path, language=active_lang)
                 raw_text = (getattr(result, "text", "") or "").strip()
-                if raw_text:
-                    sentences = [s.strip() for s in re.split(r"(?<=[.!?।])\s+", raw_text) if s.strip()]
+                clean_text = _dedupe_overlap_words(recent_words, raw_text)
+                if clean_text:
+                    recent_words.extend(clean_text.split())
+                    recent_words = recent_words[-32:]
+                    sentences = [s.strip() for s in re.split(r"(?<=[.!?।])\s+", clean_text) if s.strip()]
                     for sent in sentences:
                         committed_lines.append(sent)
                         await ws.send_json({"type": "commit", "text": sent, "chunk": chunk_idx})
