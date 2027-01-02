@@ -167,6 +167,26 @@ interface LiveProgress {
 const WORKER_URL = "https://newsradar-worker.whiteisland-27d564f3.centralindia.azurecontainerapps.io";
 const WORKER_WS_URL = "wss://newsradar-worker.whiteisland-27d564f3.centralindia.azurecontainerapps.io/ws/stream";
 
+const SAMPLE_YOUTUBE_PRESETS = [
+  { label: "DD News (EN)", lang: "en", url: "https://www.youtube.com/watch?v=XNn_3LfFpko" },
+  { label: "Aaj Tak (HI)", lang: "hi", url: "https://www.youtube.com/watch?v=7zqSlQMzovI" },
+];
+
+const SAMPLE_STREAM_PRESETS = [
+  {
+    label: "NDTV 24x7 (EN)",
+    title: "NDTV 24x7 Live",
+    lang: "en",
+    url: "https://ndtv24x7elemarchana.akamaized.net/hls/live/2003678/ndtv24x7/master.m3u8",
+  },
+  {
+    label: "NDTV India (HI)",
+    title: "NDTV India Live",
+    lang: "hi",
+    url: "https://ndtvindiaelemarchana.akamaized.net/hls/live/2003679/ndtvindia/master.m3u8",
+  },
+];
+
 const LANG_ORDER = [
   { code: "en", label: "English" },
   { code: "hi", label: "Hindi" },
@@ -989,24 +1009,42 @@ export default function HomePage() {
                 </div>
 
                 {inputMode === "youtube" ? (
-                  <form onSubmit={handleAnalyzeYouTube} className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2">
-                    <input
-                      value={ytUrl}
-                      onChange={(e) => setYtUrl(e.target.value)}
-                      placeholder="Paste any public YouTube video link (Gemini 3.1 Flash-Lite)..."
-                      className="flex-1 px-3 py-2 rounded-xl bg-slate-50 border border-slate-200 text-xs text-slate-900 placeholder-slate-400 focus:outline-none focus:border-blue-500 focus:bg-white"
-                    />
-                    <select value={ytLang} onChange={(e) => setYtLang(e.target.value)} className="px-2.5 py-2 rounded-xl bg-slate-50 border border-slate-200 text-xs text-slate-700 focus:outline-none focus:border-blue-500">
-                      <option value="en">EN</option>
-                      <option value="hi">HI</option>
-                      <option value="ta">TA</option>
-                      <option value="pa">PA</option>
-                    </select>
-                    <button type="submit" disabled={ytBusy || !ytUrl.trim()} className="inline-flex items-center justify-center gap-1.5 px-4 py-2 rounded-xl bg-blue-600 hover:bg-blue-700 text-white text-xs font-semibold cursor-pointer disabled:opacity-50 shrink-0">
-                      {ytBusy ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Sparkles className="w-3.5 h-3.5" />}
-                      {ytBusy ? "Analyzing..." : "Analyze"}
-                    </button>
-                  </form>
+                  <div className="space-y-2">
+                    <form onSubmit={handleAnalyzeYouTube} className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2">
+                      <input
+                        value={ytUrl}
+                        onChange={(e) => setYtUrl(e.target.value)}
+                        placeholder="Paste any public YouTube video link (Gemini 3.1 Flash-Lite)..."
+                        className="flex-1 px-3 py-2 rounded-xl bg-slate-50 border border-slate-200 text-xs text-slate-900 placeholder-slate-400 focus:outline-none focus:border-blue-500 focus:bg-white"
+                      />
+                      <select value={ytLang} onChange={(e) => setYtLang(e.target.value)} className="px-2.5 py-2 rounded-xl bg-slate-50 border border-slate-200 text-xs text-slate-700 focus:outline-none focus:border-blue-500">
+                        <option value="en">EN</option>
+                        <option value="hi">HI</option>
+                        <option value="ta">TA</option>
+                        <option value="pa">PA</option>
+                      </select>
+                      <button type="submit" disabled={ytBusy || !ytUrl.trim()} className="inline-flex items-center justify-center gap-1.5 px-4 py-2 rounded-xl bg-blue-600 hover:bg-blue-700 text-white text-xs font-semibold cursor-pointer disabled:opacity-50 shrink-0">
+                        {ytBusy ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Sparkles className="w-3.5 h-3.5" />}
+                        {ytBusy ? "Analyzing..." : "Analyze"}
+                      </button>
+                    </form>
+                    <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
+                      <span className="text-slate-400 font-medium">Try sample:</span>
+                      {SAMPLE_YOUTUBE_PRESETS.map((p) => (
+                        <button
+                          key={p.url}
+                          type="button"
+                          onClick={() => {
+                            setYtUrl(p.url);
+                            setYtLang(p.lang);
+                          }}
+                          className="px-2 py-0.5 rounded-full bg-blue-50 hover:bg-blue-100 text-blue-700 border border-blue-200 font-medium cursor-pointer transition"
+                        >
+                          {p.label}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
                 ) : (
                   <div className="space-y-2.5">
                     <form onSubmit={handleAnalyzeStream} className="grid grid-cols-1 sm:grid-cols-12 gap-2">
@@ -1068,6 +1106,26 @@ export default function HomePage() {
                         )}
                       </button>
                     </form>
+
+                    {!streamRunning && (
+                      <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
+                        <span className="text-slate-400 font-medium">Try sample:</span>
+                        {SAMPLE_STREAM_PRESETS.map((p) => (
+                          <button
+                            key={p.url}
+                            type="button"
+                            onClick={() => {
+                              setStreamUrl(p.url);
+                              setStreamTitle(p.title);
+                              setStreamLang(p.lang);
+                            }}
+                            className="px-2 py-0.5 rounded-full bg-emerald-50 hover:bg-emerald-100 text-emerald-700 border border-emerald-200 font-medium cursor-pointer transition"
+                          >
+                            {p.label}
+                          </button>
+                        ))}
+                      </div>
+                    )}
 
                     {(streamStatus || streamChunks.length > 0) && (
                       <div className="rounded-xl bg-emerald-50/60 border border-emerald-200 p-3 space-y-2">
