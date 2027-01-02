@@ -155,6 +155,9 @@ interface LiveProgress {
   error: string | null;
 }
 
+const WORKER_URL = "https://newsradar-worker.whiteisland-27d564f3.centralindia.azurecontainerapps.io";
+const WORKER_WS_URL = "wss://newsradar-worker.whiteisland-27d564f3.centralindia.azurecontainerapps.io/ws/stream";
+
 const LANG_ORDER = [
   { code: "en", label: "English" },
   { code: "hi", label: "Hindi" },
@@ -421,7 +424,7 @@ export default function HomePage() {
   const [streamRunning, setStreamRunning] = useState(false);
   const [streamChunks, setStreamChunks] = useState<Array<{ ts: string; text: string }>>([]);
   const [streamStatus, setStreamStatus] = useState("");
-  const streamStopRef = useRef(false);
+  const streamWsRef = useRef<WebSocket | null>(null);
   const [webhookBusy, setWebhookBusy] = useState(false);
   const [loading, setLoading] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
@@ -580,11 +583,16 @@ export default function HomePage() {
   };
 
   const handleStopStream = () => {
-    streamStopRef.current = true;
-    setStreamStatus("Stopping after current 15s chunk...");
+    if (streamWsRef.current && streamWsRef.current.readyState === WebSocket.OPEN) {
+      setStreamStatus("Stopping & saving rolling 60s window...");
+      streamWsRef.current.send(JSON.stringify({ action: "stop" }));
+    } else {
+      setStreamRunning(false);
+      setStreamStatus("Stopped.");
+    }
   };
 
-  const handleAnalyzeStream = async (e: React.FormEvent) => {
+  const handleAnalyzeStream = (e: React.FormEvent) => {
     e.preventDefault();
     if (streamRunning) {
       handleStopStream();
@@ -596,83 +604,55 @@ export default function HomePage() {
     const targetTitle = streamTitle.trim() || "Live Broadcast Clip";
     const targetLang = streamLang;
 
-    streamStopRef.current = false;
     setStreamRunning(true);
     setStreamChunks([]);
-    setStreamStatus("Starting live capture (15s rolling chunks • max 3 min safety cap)...");
+    setStreamStatus("Connecting to Azure Container App (ffmpeg + TinyASR)...");
 
-    const collected: Array<{ ts: string; text: string }> = [];
-    const maxChunks = 12; // 12 * 15s = 3 minutes safety cap for free ZeroGPU quota
-
-    let hadError = false;
     try {
-      for (let i = 0; i < maxChunks; i++) {
-        if (streamStopRef.current) break;
-        setStreamStatus(`Capturing live chunk #${i + 1} (15s via ffmpeg + TinyASR)...`);
+      const ws = new WebSocket(WORKER_WS_URL);
+      streamWsRef.current = ws;
 
-        const res = await fetch("/api/py/worker/stream", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({
-            stream_url: targetUrl,
-            language: targetLang,
-            title: targetTitle,
-            duration_sec: 15,
-          }),
-        });
-        const data = await res.json();
-        if (!res.ok) {
-          hadError = true;
-          const errMsg = data.detail || "Stream capture error.";
-          setStreamStatus(
-            errMsg.toLowerCase().includes("cookies")
-              ? "YouTube blocks cloud IPs on yt-dlp. Use a direct .m3u8/MP3 stream URL here, or use the YouTube URL tab!"
-              : errMsg
-          );
-          flash(errMsg);
-          break;
+      ws.onopen = () => {
+        ws.send(JSON.stringify({ stream_url: targetUrl, language: targetLang, title: targetTitle }));
+      };
+
+      ws.onmessage = async (event) => {
+        try {
+          const msg = JSON.parse(event.data);
+          if (msg.type === "status") {
+            setStreamStatus(msg.text || "Working...");
+          } else if (msg.type === "partial") {
+            setStreamStatus(`LIVE: ${String(msg.text || "").slice(0, 90)}`);
+          } else if (msg.type === "commit") {
+            const ts = new Date().toLocaleTimeString("en-IN", { hour12: false });
+            setStreamChunks((prev) => [...prev, { ts, text: String(msg.text || "") }]);
+          } else if (msg.type === "saved") {
+            setStreamStatus("Saved rolling 60s summary to Neon Postgres!");
+            flash(`Saved "${msg?.newsradar?.title || targetTitle}" from Azure TinyASR worker!`);
+            setTriggerFilter("worker");
+            await loadAll();
+            setStreamRunning(false);
+          } else if (msg.type === "error") {
+            setStreamStatus(`Error: ${msg.text || "Worker error"}`);
+            flash(msg.text || "Azure stream worker error.");
+            setStreamRunning(false);
+          }
+        } catch {
+          // ignore malformed event
         }
+      };
 
-        const rawText = String(data.transcript || "").replace(/^[^\n]*!\s*\n+/i, "").trim();
-        if (rawText) {
-          const ts = new Date().toLocaleTimeString("en-IN", { hour12: false });
-          collected.push({ ts, text: rawText });
-          setStreamChunks([...collected]);
-        }
+      ws.onerror = () => {
+        setStreamStatus("Could not reach Azure worker WebSocket (container may be waking up — retry in 10s).");
+        setStreamRunning(false);
+      };
 
-        if (streamStopRef.current) break;
-      }
-
-      // Save ONLY the rolling last ~60 seconds (last 2,500 chars) as 1 single row in Neon Postgres
-      if (collected.length > 0) {
-        const rollingText = collected.map((c) => `[${c.ts}] ${c.text}`).join(" ").slice(-2500);
-        setStreamStatus("Saving rolling last ~60s summary to Neon Postgres...");
-        await fetch("/api/py/ingest/transcript", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({
-            title: targetTitle,
-            transcript: rollingText,
-            language: targetLang,
-            source: "Live Stream (ffmpeg + TinyASR)",
-            url: targetUrl,
-          }),
-        });
-        setTriggerFilter("worker");
-        await loadAll();
-        flash(`Stopped — saved rolling last ~60s (${collected.length} chunks) as 1 row.`);
-      }
-      if (!hadError) {
-        setStreamStatus(
-          collected.length > 0
-            ? `Stopped • ${collected.length} chunks captured • saved latest 60s window.`
-            : "Stopped."
-        );
-      }
+      ws.onclose = () => {
+        streamWsRef.current = null;
+        setStreamRunning(false);
+      };
     } catch {
-      setStreamStatus("Stream request interrupted.");
-      flash("Stream request timed out or failed.");
-    } finally {
+      setStreamStatus("Failed to open WebSocket.");
       setStreamRunning(false);
     }
   };
@@ -887,12 +867,12 @@ export default function HomePage() {
                     </button>
                   </div>
                   <a
-                    href="https://huggingface.co/spaces/STREAK7744/newsradar-worker"
+                    href={WORKER_URL}
                     target="_blank"
                     rel="noreferrer"
                     className="inline-flex items-center gap-1 text-[11px] font-medium text-blue-600 hover:text-blue-800 px-1"
                   >
-                    Upload Audio File <ExternalLink className="w-3 h-3" />
+                    Open Worker / Upload File <ExternalLink className="w-3 h-3" />
                   </a>
                 </div>
 
