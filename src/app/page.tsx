@@ -959,43 +959,33 @@ export default function HomePage() {
                       <Radio className="w-3.5 h-3.5" /> Live Stream (TinyASR)
                     </button>
                   </div>
-                  <div className="flex items-center gap-2">
-                    {inputMode === "stream" && (
-                      <span
-                        className={`inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-[11px] font-semibold border ${
-                          workerHealth === "online"
-                            ? "bg-emerald-50 text-emerald-700 border-emerald-200"
-                            : workerHealth === "checking"
-                            ? "bg-blue-50 text-blue-700 border-blue-200"
-                            : "bg-slate-100 text-slate-600 border-slate-200"
-                        }`}
-                        title="Checked lazily only on the Live Stream tab to avoid waking Azure from scale-to-zero"
-                      >
-                        <span
-                          className={`w-1.5 h-1.5 rounded-full ${
-                            workerHealth === "online"
-                              ? "bg-emerald-500"
-                              : workerHealth === "checking"
-                              ? "bg-blue-500 animate-pulse"
-                              : "bg-slate-400"
-                          }`}
-                        />
-                        {workerHealth === "online"
-                          ? "Worker Online"
+                  {inputMode === "stream" && (
+                    <span
+                      className={`inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-[11px] font-semibold border ${
+                        workerHealth === "online"
+                          ? "bg-emerald-50 text-emerald-700 border-emerald-200"
                           : workerHealth === "checking"
-                          ? "Checking..."
-                          : "Sleeping (wakes on start)"}
-                      </span>
-                    )}
-                    <a
-                      href={WORKER_URL}
-                      target="_blank"
-                      rel="noreferrer"
-                      className="inline-flex items-center gap-1 text-[11px] font-medium text-blue-600 hover:text-blue-800 px-1"
+                          ? "bg-blue-50 text-blue-700 border-blue-200"
+                          : "bg-slate-100 text-slate-600 border-slate-200"
+                      }`}
+                      title="Checked lazily only on the Live Stream tab to avoid waking Azure from scale-to-zero"
                     >
-                      Open Worker / Upload File <ExternalLink className="w-3 h-3" />
-                    </a>
-                  </div>
+                      <span
+                        className={`w-1.5 h-1.5 rounded-full ${
+                          workerHealth === "online"
+                            ? "bg-emerald-500"
+                            : workerHealth === "checking"
+                            ? "bg-blue-500 animate-pulse"
+                            : "bg-slate-400"
+                        }`}
+                      />
+                      {workerHealth === "online"
+                        ? "Worker Online"
+                        : workerHealth === "checking"
+                        ? "Checking..."
+                        : "Sleeping (wakes on start)"}
+                    </span>
+                  )}
                 </div>
 
                 {inputMode === "youtube" ? (
@@ -1502,24 +1492,14 @@ export default function HomePage() {
               <RunEfficiencyChart runs={stats?.recent_runs || []} />
 
               <div className="rounded-3xl border border-emerald-100 bg-white/90 p-5 shadow-sm space-y-4">
-                <div className="flex flex-wrap items-center justify-between gap-2">
-                  <div className="flex items-center gap-2">
-                    <div className="w-8 h-8 rounded-xl bg-emerald-50 border border-emerald-200 flex items-center justify-center">
-                      <Radio className="w-4 h-4 text-emerald-600" />
-                    </div>
-                    <div>
-                      <h3 className="text-sm font-semibold text-slate-900">Live Worker Activity (Azure TinyASR)</h3>
-                      <p className="text-[11px] text-slate-500">Tracked from Postgres — zero Azure secrets stored in Vercel</p>
-                    </div>
+                <div className="flex items-center gap-2">
+                  <div className="w-8 h-8 rounded-xl bg-emerald-50 border border-emerald-200 flex items-center justify-center">
+                    <Radio className="w-4 h-4 text-emerald-600" />
                   </div>
-                  <a
-                    href="https://portal.azure.com"
-                    target="_blank"
-                    rel="noreferrer"
-                    className="inline-flex items-center gap-1 text-[11px] font-semibold text-blue-600 hover:text-blue-800 px-2.5 py-1 rounded-lg bg-blue-50 border border-blue-100"
-                  >
-                    Azure Metrics & Cost <ExternalLink className="w-3 h-3" />
-                  </a>
+                  <div>
+                    <h3 className="text-sm font-semibold text-slate-900">Live Worker Activity (Azure TinyASR)</h3>
+                    <p className="text-[11px] text-slate-500">Tracked from Postgres — zero Azure secrets stored in Vercel</p>
+                  </div>
                 </div>
                 <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
                   <div className="rounded-2xl bg-slate-50/90 border border-slate-100 p-3.5">
