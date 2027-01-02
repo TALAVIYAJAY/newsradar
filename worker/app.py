@@ -254,10 +254,10 @@ async def ws_live_stream(ws: WebSocket):
         chunk_q: "queue.Queue[Optional[bytes]]" = queue.Queue(maxsize=16)
         frame_samples = 3200  # 0.2s at 16 kHz mono
         frame_bytes = frame_samples * 2  # 16-bit PCM
-        overlap_bytes = int(16000 * 2 * 1.5)  # 1.5s audio overlap
-        min_bytes = 16000 * 2 * 6             # Wait >= 6s (ignores short breaths)
-        max_bytes = 16000 * 2 * 12            # Force flush at 12s max
-        silence_frames_needed = 3             # 0.6s of quiet triggers clean boundary
+        overlap_bytes = int(16000 * 2 * 1.5)  # 1.5s audio overlap (zero dropped boundary words)
+        min_bytes = int(16000 * 2 * 3.5)      # Snappy flush starting at 3.5s
+        max_bytes = 16000 * 2 * 6             # Max 6s wait even for nonstop speakers
+        silence_frames_needed = 2             # 0.4s quiet triggers clean split
 
         ff_proc = subprocess.Popen(
             [
