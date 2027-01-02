@@ -114,7 +114,7 @@ def _push_to_newsradar(
 ) -> dict:
     payload = {
         "title": (title or "Live Broadcast Clip")[:300],
-        "transcript": transcript.strip()[:2500],
+        "transcript": transcript.strip()[:4000],
         "language": language,
         "source": source[:120],
         "url": url or None,
@@ -303,7 +303,7 @@ async def ws_live_stream(ws: WebSocket):
                 auto_stopped = True
                 await ws.send_json({
                     "type": "status",
-                    "text": "Auto-stopped at 3:00 safety limit — saving rolling 60s window...",
+                    "text": "Auto-stopped at 3:00 safety limit — summarizing & saving...",
                 })
                 break
             if pending is not None:
@@ -338,11 +338,11 @@ async def ws_live_stream(ws: WebSocket):
         if latest_partial:
             committed_lines.append(latest_partial)
 
-        # Save rolling last ~60s (last 2,500 chars) as 1 row in NewsRadar Neon Postgres
-        final_text = " ".join(committed_lines).strip()[-2500:]
+        # Save full session transcript (capped at 4,000 chars for a 3-min stream)
+        final_text = " ".join(committed_lines).strip()[-4000:]
         if final_text:
             try:
-                await ws.send_json({"type": "status", "text": "Saving rolling 60s window to NewsRadar..."})
+                await ws.send_json({"type": "status", "text": "Summarizing with Gemini & saving to NewsRadar..."})
                 saved = await asyncio.to_thread(
                     _push_to_newsradar,
                     title,
@@ -413,7 +413,7 @@ def home():
     </div>
     <div class="btns">
       <button id="startBtn">Start Live</button>
-      <button id="stopBtn" class="stop" disabled>Stop & Save 60s</button>
+      <button id="stopBtn" class="stop" disabled>Stop & Save</button>
       <span id="status">Idle</span>
     </div>
     <div id="captions"><span class="partial">Live captions will appear here in real time...</span></div>
@@ -477,7 +477,7 @@ startBtn.onclick = () => {
 };
 stopBtn.onclick = () => {
   if (ws && ws.readyState === 1) {
-    statusEl.textContent = 'Stopping & saving rolling 60s window...';
+    statusEl.textContent = 'Summarizing & saving transcript...';
     ws.send(JSON.stringify({ action: 'stop' }));
   }
 };

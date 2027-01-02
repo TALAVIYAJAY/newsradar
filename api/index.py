@@ -346,7 +346,7 @@ def ingest_worker_transcript(payload: TranscriptIngestRequest):
 
     init_db()
     clean_url = (payload.url or "").strip() or f"worker://tinyasr/{url_hash(payload.title + payload.transcript[:80])}"
-    transcript_capped = payload.transcript.strip()[:2500]
+    transcript_capped = payload.transcript.strip()[:4000]
     item = {
         "url_hash": url_hash(clean_url),
         "content_hash": content_hash(payload.title, transcript_capped[:300]),

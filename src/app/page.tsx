@@ -584,7 +584,7 @@ export default function HomePage() {
 
   const handleStopStream = () => {
     if (streamWsRef.current && streamWsRef.current.readyState === WebSocket.OPEN) {
-      setStreamStatus("Stopping & saving rolling 60s window...");
+      setStreamStatus("Stopping, summarizing & saving...");
       streamWsRef.current.send(JSON.stringify({ action: "stop" }));
     } else {
       setStreamRunning(false);
@@ -628,8 +628,8 @@ export default function HomePage() {
             setStreamChunks((prev) => [...prev, { ts, text: String(msg.text || "") }]);
           } else if (msg.type === "saved") {
             const doneMsg = msg.auto_stopped
-              ? "Auto-stopped at 3:00 safety limit — saved rolling 60s window."
-              : "Saved rolling 60s summary to Neon Postgres!";
+              ? "Auto-stopped at 3:00 — transcript summarized & saved."
+              : "Transcript summarized & saved to Neon Postgres!";
             setStreamStatus(doneMsg);
             flash(`Saved "${msg?.newsradar?.title || targetTitle}" from Azure TinyASR worker!`);
             setTriggerFilter("worker");
@@ -938,7 +938,7 @@ export default function HomePage() {
                       >
                         {streamRunning ? (
                           <>
-                            <X className="w-3.5 h-3.5" /> Stop &amp; Save 60s
+                            <X className="w-3.5 h-3.5" /> Stop &amp; Save
                           </>
                         ) : (
                           <>
