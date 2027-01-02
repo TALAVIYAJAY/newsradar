@@ -92,6 +92,7 @@ class TranscriptIngestRequest(BaseModel):
     language: str = Field(default="en", pattern=r"^(en|hi|ta|pa)$")
     source: str = Field(default="TinyASR Worker", max_length=120)
     url: Optional[str] = Field(default=None, max_length=500)
+    session_id: Optional[str] = Field(default=None, max_length=64)
 
 
 class WorkerStreamRequest(BaseModel):
@@ -346,9 +347,10 @@ def ingest_worker_transcript(payload: TranscriptIngestRequest):
 
     init_db()
     clean_url = (payload.url or "").strip() or f"worker://tinyasr/{url_hash(payload.title + payload.transcript[:80])}"
+    dedupe_key = f"{clean_url}#session={payload.session_id.strip()}" if payload.session_id and payload.session_id.strip() else clean_url
     transcript_capped = payload.transcript.strip()[:4000]
     item = {
-        "url_hash": url_hash(clean_url),
+        "url_hash": url_hash(dedupe_key),
         "content_hash": content_hash(payload.title, transcript_capped[:300]),
         "norm_title": normalize_title(payload.title),
         "source": payload.source[:120],

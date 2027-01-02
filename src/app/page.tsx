@@ -425,9 +425,12 @@ export default function HomePage() {
   const [streamRunning, setStreamRunning] = useState(false);
   const [streamChunks, setStreamChunks] = useState<Array<{ ts: string; text: string }>>([]);
   const [streamStatus, setStreamStatus] = useState("");
+  const [streamCountdown, setStreamCountdown] = useState<number | null>(null);
   const [streamDoneNote, setStreamDoneNote] = useState<{ kind: "auto" | "manual"; text: string } | null>(null);
   const streamWsRef = useRef<WebSocket | null>(null);
   const streamBoxRef = useRef<HTMLDivElement | null>(null);
+  const countdownTimerRef = useRef<number | null>(null);
+  const firstCaptionSeenRef = useRef(false);
   const delayTimersRef = useRef<number[]>([]);
   const [webhookBusy, setWebhookBusy] = useState(false);
   const [loading, setLoading] = useState(false);
@@ -592,7 +595,31 @@ export default function HomePage() {
     }
   };
 
+  const stopCountdown = () => {
+    if (countdownTimerRef.current !== null) {
+      window.clearInterval(countdownTimerRef.current);
+      countdownTimerRef.current = null;
+    }
+    setStreamCountdown(null);
+  };
+
+  const startCountdownIfNeeded = () => {
+    if (firstCaptionSeenRef.current) return;
+    firstCaptionSeenRef.current = true;
+    setStreamCountdown(180);
+    countdownTimerRef.current = window.setInterval(() => {
+      setStreamCountdown((prev) => {
+        if (prev === null || prev <= 1) {
+          stopCountdown();
+          return null;
+        }
+        return prev - 1;
+      });
+    }, 1000);
+  };
+
   const handleStopStream = () => {
+    stopCountdown();
     if (streamWsRef.current && streamWsRef.current.readyState === WebSocket.OPEN) {
       setStreamStatus("Stopping, summarizing & saving...");
       streamWsRef.current.send(JSON.stringify({ action: "stop" }));
@@ -616,6 +643,8 @@ export default function HomePage() {
 
     delayTimersRef.current.forEach((t) => window.clearTimeout(t));
     delayTimersRef.current = [];
+    stopCountdown();
+    firstCaptionSeenRef.current = false;
     setStreamRunning(true);
     setStreamChunks([]);
     setStreamDoneNote(null);
@@ -639,6 +668,7 @@ export default function HomePage() {
           } else if (msg.type === "commit") {
             const text = String(msg.text || "");
             const emit = () => {
+              startCountdownIfNeeded();
               const ts = new Date().toLocaleTimeString("en-IN", { hour12: false });
               setStreamChunks((prev) => [...prev, { ts, text }]);
             };
@@ -649,6 +679,7 @@ export default function HomePage() {
               emit();
             }
           } else if (msg.type === "saved") {
+            stopCountdown();
             const isAuto = Boolean(msg.auto_stopped);
             const doneMsg = isAuto
               ? "Auto-stopped at 3:00 safety limit — full transcript summarized & saved."
@@ -660,6 +691,7 @@ export default function HomePage() {
             await loadAll();
             setStreamRunning(false);
           } else if (msg.type === "error") {
+            stopCountdown();
             setStreamStatus(`Error: ${msg.text || "Worker error"}`);
             flash(msg.text || "Azure stream worker error.");
             setStreamRunning(false);
@@ -675,6 +707,7 @@ export default function HomePage() {
       };
 
       ws.onclose = () => {
+        stopCountdown();
         streamWsRef.current = null;
         setStreamRunning(false);
       };
@@ -991,7 +1024,20 @@ export default function HomePage() {
                             {streamRunning && <span className="w-2 h-2 rounded-full bg-rose-500 animate-pulse" />}
                             {streamStatus}
                           </span>
-                          <span className="font-mono text-emerald-700">{streamChunks.length} chunk(s)</span>
+                          <div className="flex items-center gap-2 shrink-0">
+                            {streamCountdown !== null && (
+                              <span
+                                className={`font-mono px-2 py-0.5 rounded-full border ${
+                                  streamCountdown <= 30
+                                    ? "bg-amber-100 text-amber-800 border-amber-300"
+                                    : "bg-white text-emerald-700 border-emerald-200"
+                                }`}
+                              >
+                                {Math.floor(streamCountdown / 60)}:{String(streamCountdown % 60).padStart(2, "0")} left (3:00 limit)
+                              </span>
+                            )}
+                            <span className="font-mono text-emerald-700">{streamChunks.length} chunk(s)</span>
+                          </div>
                         </div>
                         {streamChunks.length > 0 && (
                           <div

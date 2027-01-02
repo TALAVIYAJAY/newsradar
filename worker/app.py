@@ -110,7 +110,12 @@ def _extract_wav_from_file(input_path: str, output_wav: str, max_seconds: int = 
 
 
 def _push_to_newsradar(
-    title: str, transcript: str, language: str, source: str, url: Optional[str] = None
+    title: str,
+    transcript: str,
+    language: str,
+    source: str,
+    url: Optional[str] = None,
+    session_id: Optional[str] = None,
 ) -> dict:
     payload = {
         "title": (title or "Live Broadcast Clip")[:300],
@@ -118,6 +123,7 @@ def _push_to_newsradar(
         "language": language,
         "source": source[:120],
         "url": url or None,
+        "session_id": session_id,
     }
     with httpx.Client(timeout=25.0) as client:
         resp = client.post(NEWSRADAR_API_URL, json=payload)
@@ -405,6 +411,7 @@ async def ws_live_stream(ws: WebSocket):
 
         # Save full session transcript (capped at 4,000 chars for a 3-min stream)
         final_text = " ".join(committed_lines).strip()[-4000:]
+        session_id = str(int(time.time()))
         if final_text:
             try:
                 await ws.send_json({"type": "status", "text": "Summarizing with Gemini & saving to NewsRadar..."})
@@ -415,6 +422,7 @@ async def ws_live_stream(ws: WebSocket):
                     language,
                     "Live Stream (Docker ffmpeg + TinyASR)",
                     stream_url,
+                    session_id,
                 )
                 await ws.send_json({
                     "type": "saved",
