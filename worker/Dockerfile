@@ -1,12 +1,10 @@
 FROM python:3.12-slim
 
-# Install ffmpeg for live stream & video-to-audio extraction
 RUN apt-get update && apt-get install -y --no-install-recommends \
     ffmpeg \
     ca-certificates \
     && rm -rf /var/lib/apt/lists/*
 
-# Non-root user required by Hugging Face Spaces
 RUN useradd -m -u 1000 user
 USER user
 ENV HOME=/home/user \
@@ -14,6 +12,7 @@ ENV HOME=/home/user \
     PYTHONUNBUFFERED=1 \
     NEWSRADAR_API_URL=https://newsradar-beta.vercel.app/api/py/ingest/transcript
 
+RUN mkdir -p $HOME/.cache/tinyasr && chown -R user:user $HOME/.cache
 WORKDIR $HOME/app
 
 COPY --chown=user requirements.txt .
