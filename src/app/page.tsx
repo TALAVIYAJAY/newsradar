@@ -424,6 +424,7 @@ export default function HomePage() {
   const [streamRunning, setStreamRunning] = useState(false);
   const [streamChunks, setStreamChunks] = useState<Array<{ ts: string; text: string }>>([]);
   const [streamStatus, setStreamStatus] = useState("");
+  const [streamDoneNote, setStreamDoneNote] = useState<{ kind: "auto" | "manual"; text: string } | null>(null);
   const streamWsRef = useRef<WebSocket | null>(null);
   const streamBoxRef = useRef<HTMLDivElement | null>(null);
   const [webhookBusy, setWebhookBusy] = useState(false);
@@ -613,6 +614,7 @@ export default function HomePage() {
 
     setStreamRunning(true);
     setStreamChunks([]);
+    setStreamDoneNote(null);
     setStreamStatus("Connecting to Azure Container App (ffmpeg + TinyASR)...");
 
     try {
@@ -634,10 +636,12 @@ export default function HomePage() {
             const ts = new Date().toLocaleTimeString("en-IN", { hour12: false });
             setStreamChunks((prev) => [...prev, { ts, text: String(msg.text || "") }]);
           } else if (msg.type === "saved") {
-            const doneMsg = msg.auto_stopped
-              ? "Auto-stopped at 3:00 — transcript summarized & saved."
-              : "Transcript summarized & saved to Neon Postgres!";
+            const isAuto = Boolean(msg.auto_stopped);
+            const doneMsg = isAuto
+              ? "Auto-stopped at 3:00 safety limit — full transcript summarized & saved."
+              : "Stopped manually — full transcript summarized & saved.";
             setStreamStatus(doneMsg);
+            setStreamDoneNote({ kind: isAuto ? "auto" : "manual", text: doneMsg });
             flash(`Saved "${msg?.newsradar?.title || targetTitle}" from Azure TinyASR worker!`);
             setTriggerFilter("worker");
             await loadAll();
@@ -975,6 +979,18 @@ export default function HomePage() {
                                 {c.text}
                               </p>
                             ))}
+                          </div>
+                        )}
+                        {streamDoneNote && (
+                          <div
+                            className={`rounded-lg px-3 py-2 text-xs font-medium flex items-center gap-2 border ${
+                              streamDoneNote.kind === "auto"
+                                ? "bg-amber-50 text-amber-800 border-amber-200"
+                                : "bg-blue-50 text-blue-800 border-blue-200"
+                            }`}
+                          >
+                            <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
+                            <span>{streamDoneNote.text}</span>
                           </div>
                         )}
                       </div>
