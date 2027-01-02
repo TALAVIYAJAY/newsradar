@@ -1,4 +1,4 @@
-name: Build & Push TinyASR Worker Image (GHCR — Free)
+name: Build & Deploy TinyASR Worker (GHCR + Azure)
 
 on:
   push:
@@ -13,7 +13,7 @@ permissions:
   packages: write
 
 jobs:
-  build-and-push:
+  build-and-deploy:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
@@ -32,4 +32,18 @@ jobs:
           context: ./worker
           file: ./worker/Dockerfile
           push: true
-          tags: ghcr.io/talaviyajay/newsradar-worker:latest
+          tags: |
+            ghcr.io/talaviyajay/newsradar-worker:latest
+            ghcr.io/talaviyajay/newsradar-worker:${{ github.sha }}
+
+      - name: Log in to Azure
+        uses: azure/login@v2
+        with:
+          creds: ${{ secrets.AZURE_CREDENTIALS }}
+
+      - name: Deploy new revision to Azure Container Apps
+        uses: azure/container-apps-deploy-action@v2
+        with:
+          containerAppName: newsradar-worker
+          resourceGroup: newsradar-rg
+          imageToDeploy: ghcr.io/talaviyajay/newsradar-worker:${{ github.sha }}
