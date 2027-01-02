@@ -44,6 +44,8 @@ NEWSRADAR_API_URL = os.getenv(
     "https://newsradar-beta.vercel.app/api/py/ingest/transcript",
 )
 
+MAX_STREAM_SECONDS = 180  # 3-minute hard auto-stop to protect Azure free-tier CPU hours
+
 MODEL_PACK_BY_LANG = {
     "en": "en-es-it-pt",
     "hi": "hi-mr-ur",
@@ -294,7 +296,16 @@ async def ws_live_stream(ws: WebSocket):
 
         chunk_idx = 0
         pending: Optional[bytes] = first_chunk
+        stream_started_at = time.monotonic()
+        auto_stopped = False
         while not stop_event.is_set():
+            if (time.monotonic() - stream_started_at) >= MAX_STREAM_SECONDS:
+                auto_stopped = True
+                await ws.send_json({
+                    "type": "status",
+                    "text": "Auto-stopped at 3:00 safety limit — saving rolling 60s window...",
+                })
+                break
             if pending is not None:
                 pcm_bytes = pending
                 pending = None
@@ -340,7 +351,12 @@ async def ws_live_stream(ws: WebSocket):
                     "Live Stream (Docker ffmpeg + TinyASR)",
                     stream_url,
                 )
-                await ws.send_json({"type": "saved", "text": final_text, "newsradar": saved})
+                await ws.send_json({
+                    "type": "saved",
+                    "text": final_text,
+                    "auto_stopped": auto_stopped,
+                    "newsradar": saved,
+                })
             except Exception as exc:
                 await ws.send_json({"type": "error", "text": f"Saved failed: {exc}"})
         else:

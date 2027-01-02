@@ -627,7 +627,10 @@ export default function HomePage() {
             const ts = new Date().toLocaleTimeString("en-IN", { hour12: false });
             setStreamChunks((prev) => [...prev, { ts, text: String(msg.text || "") }]);
           } else if (msg.type === "saved") {
-            setStreamStatus("Saved rolling 60s summary to Neon Postgres!");
+            const doneMsg = msg.auto_stopped
+              ? "Auto-stopped at 3:00 safety limit — saved rolling 60s window."
+              : "Saved rolling 60s summary to Neon Postgres!";
+            setStreamStatus(doneMsg);
             flash(`Saved "${msg?.newsradar?.title || targetTitle}" from Azure TinyASR worker!`);
             setTriggerFilter("worker");
             await loadAll();
