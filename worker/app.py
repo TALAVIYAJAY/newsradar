@@ -15,8 +15,10 @@ True real-time pipeline:
 import asyncio
 import json
 import os
+import queue
 import subprocess
 import tempfile
+import threading
 import time
 import wave
 from typing import Dict, List, Optional
@@ -30,6 +32,11 @@ try:
     from tinyasr import Model as TinyASRModel
 except Exception:
     TinyASRModel = None  # type: ignore[assignment]
+
+try:
+    import tinyasr as _tinyasr_pkg
+except Exception:
+    _tinyasr_pkg = None  # type: ignore[assignment]
 
 NEWSRADAR_API_URL = os.getenv(
     "NEWSRADAR_API_URL",
@@ -45,6 +52,27 @@ MODEL_PACK_BY_LANG = {
 
 app = FastAPI(title="NewsRadar Real-Time ffmpeg + TinyASR Worker", version="2.0.0")
 _MODEL_CACHE: Dict[str, object] = {}
+
+
+def _detect_language(wav_path: str) -> tuple[str, str]:
+    """
+    Attempts automatic language detection using TinyLID if bundled in this tinyasr build.
+    Maps detected code to (en|hi|ta|pa, note). Gracefully falls back to 'en'.
+    """
+    if _tinyasr_pkg is not None:
+        for attr in ("LanguageDetector", "LanguageIdentifier", "Lid", "LID"):
+            cls = getattr(_tinyasr_pkg, attr, None)
+            if cls is not None:
+                try:
+                    det = cls()
+                    res = det.detect(wav_path) if hasattr(det, "detect") else det(wav_path)
+                    code = str(getattr(res, "language", res) or "en").lower()[:2]
+                    if code in MODEL_PACK_BY_LANG:
+                        return code, f"Auto-detected: {code.upper()} (TinyLID)"
+                    return "en", f"Detected '{code}' (outside EN/HI/TA/PA) -> using EN"
+                except Exception:
+                    pass
+    return "en", "Auto mode using EN (select HI/TA/PA manually for regional channels)"
 
 
 def _get_model(language: str):
@@ -179,103 +207,116 @@ async def ws_live_stream(ws: WebSocket):
     try:
         init_msg = json.loads(await ws.receive_text())
         stream_url = str(init_msg.get("stream_url") or "").strip()
-        language = str(init_msg.get("language") or "en").strip().lower()
+        language = str(init_msg.get("language") or "auto").strip().lower()
         title = str(init_msg.get("title") or "Live Broadcast Stream").strip()
         if not stream_url:
             await ws.send_json({"type": "error", "text": "Please provide a stream URL."})
             return
-        if language not in MODEL_PACK_BY_LANG:
-            language = "en"
-
-        await ws.send_json({"type": "status", "text": "Loading TinyASR model pack..."})
-        model = await asyncio.to_thread(_get_model, language)
+        if language not in MODEL_PACK_BY_LANG and language != "auto":
+            language = "auto"
 
         await ws.send_json({"type": "status", "text": "Resolving stream URL..."})
         resolved_url = await asyncio.to_thread(_resolve_stream_url, stream_url)
 
         stop_task = asyncio.create_task(listen_for_stop())
 
-        # Mode A: Native real-time TinyASR streaming session (gapless!)
-        if hasattr(model, "session"):
-            await ws.send_json({"type": "status", "text": "LIVE (native ffmpeg PCM -> TinyASR session)"})
-            ff_proc = subprocess.Popen(
-                [
-                    "ffmpeg", "-loglevel", "error", "-reconnect", "1", "-reconnect_streamed", "1",
-                    "-i", resolved_url,
-                    "-vn", "-ac", "1", "-ar", "16000", "-f", "f32le", "pipe:1",
-                ],
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                bufsize=0,
-            )
-            chunk_bytes = 8000 * 4  # 0.5s of 16 kHz mono float32 PCM
-            with model.session(language) as session:
-                while not stop_event.is_set():
-                    data = await asyncio.to_thread(ff_proc.stdout.read, chunk_bytes)
-                    if not data:
-                        break
-                    samples = np.frombuffer(data, dtype=np.float32)
-                    events = await asyncio.to_thread(session.push, samples)
-                    for ev in events or []:
-                        kind, text = _extract_event_info(ev)
-                        if not text:
-                            continue
-                        if "commit" in kind or "final" in kind:
-                            committed_lines.append(text)
-                            latest_partial = ""
-                            await ws.send_json({"type": "commit", "text": text})
-                        elif "partial" in kind or "replace" in kind:
-                            latest_partial = text
-                            await ws.send_json({"type": "partial", "text": text})
+        # Producer-consumer background pipe so ffmpeg NEVER stalls waiting for TinyASR!
+        chunk_q: "queue.Queue[Optional[bytes]]" = queue.Queue(maxsize=12)
+        chunk_bytes = 16000 * 2 * 8  # Exact 8 seconds of 16 kHz mono 16-bit PCM
 
-                for ev in await asyncio.to_thread(session.finish) or []:
-                    _, text = _extract_event_info(ev)
-                    if text:
-                        committed_lines.append(text)
-                        await ws.send_json({"type": "commit", "text": text})
-        else:
-            # Mode B: Single continuous ffmpeg pipe -> non-overlapping 8s WAV chunks
-            # (Zero HLS segment overlap, zero repeated sentences, zero CDN reconnect delay!)
-            await ws.send_json({"type": "status", "text": "LIVE (continuous ffmpeg pipe -> TinyASR)"})
-            ff_proc = subprocess.Popen(
-                [
-                    "ffmpeg", "-loglevel", "error", "-reconnect", "1", "-reconnect_streamed", "1",
-                    "-i", resolved_url,
-                    "-vn", "-ac", "1", "-ar", "16000", "-f", "s16le", "pipe:1",
-                ],
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                bufsize=0,
-            )
-            chunk_bytes = 16000 * 2 * 8  # Exact 8 seconds of 16 kHz mono 16-bit PCM
-            chunk_idx = 0
-            while not stop_event.is_set():
-                buf = bytearray()
-                while len(buf) < chunk_bytes and not stop_event.is_set():
-                    piece = await asyncio.to_thread(ff_proc.stdout.read, chunk_bytes - len(buf))
-                    if not piece:
+        ff_proc = subprocess.Popen(
+            [
+                "ffmpeg", "-loglevel", "error", "-reconnect", "1", "-reconnect_streamed", "1",
+                "-i", resolved_url,
+                "-vn", "-ac", "1", "-ar", "16000", "-f", "s16le", "pipe:1",
+            ],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            bufsize=0,
+        )
+
+        def _reader_thread():
+            try:
+                while not stop_event.is_set() and ff_proc and ff_proc.stdout:
+                    buf = bytearray()
+                    while len(buf) < chunk_bytes and not stop_event.is_set():
+                        piece = ff_proc.stdout.read(chunk_bytes - len(buf))
+                        if not piece:
+                            break
+                        buf.extend(piece)
+                    if not buf:
                         break
-                    buf.extend(piece)
-                if not buf:
-                    break
-                chunk_idx += 1
-                with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as tf:
-                    wav_path = tf.name
+                    try:
+                        chunk_q.put_nowait(bytes(buf))
+                    except queue.Full:
+                        # Drop oldest only if severely backlogged
+                        try:
+                            chunk_q.get_nowait()
+                        except queue.Empty:
+                            pass
+                        chunk_q.put_nowait(bytes(buf))
+            finally:
+                chunk_q.put(None)
+
+        threading.Thread(target=_reader_thread, daemon=True).start()
+
+        def _write_temp_wav(pcm_bytes: bytes) -> str:
+            with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as tf:
+                path = tf.name
+            with wave.open(path, "wb") as wf:
+                wf.setnchannels(1)
+                wf.setsampwidth(2)
+                wf.setframerate(16000)
+                wf.writeframes(pcm_bytes)
+            return path
+
+        # Resolve language (Auto via TinyLID on first chunk, or manual)
+        active_lang = language
+        first_chunk: Optional[bytes] = None
+        if active_lang == "auto":
+            await ws.send_json({"type": "status", "text": "Listening to detect language..."})
+            first_chunk = await asyncio.to_thread(chunk_q.get)
+            if first_chunk:
+                tmp_wav = _write_temp_wav(first_chunk)
                 try:
-                    with wave.open(wav_path, "wb") as wf:
-                        wf.setnchannels(1)
-                        wf.setsampwidth(2)
-                        wf.setframerate(16000)
-                        wf.writeframes(bytes(buf))
-                    result = await asyncio.to_thread(model.transcribe, wav_path, language=language)
-                    text = (getattr(result, "text", "") or "").strip()
-                    if text:
-                        committed_lines.append(text)
-                        await ws.send_json({"type": "commit", "text": text, "chunk": chunk_idx})
+                    active_lang, note = _detect_language(tmp_wav)
                 finally:
-                    if os.path.exists(wav_path):
-                        os.remove(wav_path)
+                    if os.path.exists(tmp_wav):
+                        os.remove(tmp_wav)
+                await ws.send_json({"type": "detected", "language": active_lang, "text": note})
+            else:
+                active_lang = "en"
 
+        await ws.send_json({"type": "status", "text": f"Loading TinyASR ({active_lang.upper()})..."})
+        model = await asyncio.to_thread(_get_model, active_lang)
+        await ws.send_json({"type": "status", "text": f"LIVE ({active_lang.upper()} • buffered ffmpeg pipe -> TinyASR)"})
+
+        chunk_idx = 0
+        pending: Optional[bytes] = first_chunk
+        while not stop_event.is_set():
+            if pending is not None:
+                pcm_bytes = pending
+                pending = None
+            else:
+                try:
+                    pcm_bytes = await asyncio.to_thread(chunk_q.get, True, 1.0)
+                except queue.Empty:
+                    continue
+            if pcm_bytes is None:
+                break
+            chunk_idx += 1
+            wav_path = _write_temp_wav(pcm_bytes)
+            try:
+                result = await asyncio.to_thread(model.transcribe, wav_path, language=active_lang)
+                text = (getattr(result, "text", "") or "").strip()
+                if text:
+                    committed_lines.append(text)
+                    await ws.send_json({"type": "commit", "text": text, "chunk": chunk_idx})
+            finally:
+                if os.path.exists(wav_path):
+                    os.remove(wav_path)
+
+        language = active_lang
         stop_task.cancel()
         if ff_proc and ff_proc.poll() is None:
             ff_proc.terminate()

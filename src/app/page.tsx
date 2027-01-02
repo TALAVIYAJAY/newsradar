@@ -420,7 +420,7 @@ export default function HomePage() {
   const [ytBusy, setYtBusy] = useState(false);
   const [streamUrl, setStreamUrl] = useState("");
   const [streamTitle, setStreamTitle] = useState("Live Broadcast Clip");
-  const [streamLang, setStreamLang] = useState("en");
+  const [streamLang, setStreamLang] = useState("auto");
   const [streamRunning, setStreamRunning] = useState(false);
   const [streamChunks, setStreamChunks] = useState<Array<{ ts: string; text: string }>>([]);
   const [streamStatus, setStreamStatus] = useState("");
@@ -619,7 +619,7 @@ export default function HomePage() {
       ws.onmessage = async (event) => {
         try {
           const msg = JSON.parse(event.data);
-          if (msg.type === "status") {
+          if (msg.type === "status" || msg.type === "detected") {
             setStreamStatus(msg.text || "Working...");
           } else if (msg.type === "partial") {
             setStreamStatus(`LIVE: ${String(msg.text || "").slice(0, 90)}`);
@@ -918,6 +918,7 @@ export default function HomePage() {
                         disabled={streamRunning}
                         className="sm:col-span-1 px-2 py-2 rounded-xl bg-slate-50 border border-slate-200 text-xs text-slate-700 focus:outline-none focus:border-emerald-500 disabled:opacity-60"
                       >
+                        <option value="auto">Auto</option>
                         <option value="en">EN</option>
                         <option value="hi">HI</option>
                         <option value="ta">TA</option>
