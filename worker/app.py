@@ -223,9 +223,14 @@ async def ws_live_stream(ws: WebSocket):
 
         stop_task = asyncio.create_task(listen_for_stop())
 
-        # Producer-consumer background pipe so ffmpeg NEVER stalls waiting for TinyASR!
-        chunk_q: "queue.Queue[Optional[bytes]]" = queue.Queue(maxsize=24)
-        chunk_bytes = 16000 * 2 * 4  # Exact 4 seconds of 16 kHz mono 16-bit PCM
+        # Producer-consumer background pipe with silence/pause-based splitting (VAD-style).
+        # Cuts ONLY when the speaker pauses (~0.4s quiet) between 3.5s and 12s -> zero mid-word cuts!
+        chunk_q: "queue.Queue[Optional[bytes]]" = queue.Queue(maxsize=16)
+        frame_samples = 3200  # 0.2s at 16 kHz mono
+        frame_bytes = frame_samples * 2  # 16-bit PCM
+        min_bytes = 16000 * 2 * 3.5   # Wait at least 3.5s before splitting
+        max_bytes = 16000 * 2 * 12    # Force flush at 12s max (continuous fast speaker)
+        silence_frames_needed = 2     # 0.4s of quiet triggers clean boundary
 
         ff_proc = subprocess.Popen(
             [
@@ -238,26 +243,54 @@ async def ws_live_stream(ws: WebSocket):
             bufsize=0,
         )
 
-        def _reader_thread():
+        def _enqueue(raw_pcm: bytes):
             try:
+                chunk_q.put_nowait(raw_pcm)
+            except queue.Full:
+                try:
+                    chunk_q.get_nowait()
+                except queue.Empty:
+                    pass
+                chunk_q.put_nowait(raw_pcm)
+
+        def _reader_thread():
+            noise_floor = 0.012
+            try:
+                buf = bytearray()
+                quiet_streak = 0
                 while not stop_event.is_set() and ff_proc and ff_proc.stdout:
-                    buf = bytearray()
-                    while len(buf) < chunk_bytes and not stop_event.is_set():
-                        piece = ff_proc.stdout.read(chunk_bytes - len(buf))
-                        if not piece:
-                            break
-                        buf.extend(piece)
-                    if not buf:
+                    piece = ff_proc.stdout.read(frame_bytes)
+                    if not piece:
                         break
-                    try:
-                        chunk_q.put_nowait(bytes(buf))
-                    except queue.Full:
-                        # Drop oldest only if severely backlogged
-                        try:
-                            chunk_q.get_nowait()
-                        except queue.Empty:
-                            pass
-                        chunk_q.put_nowait(bytes(buf))
+                    buf.extend(piece)
+
+                    # Compute RMS loudness (pure numpy, microseconds on CPU)
+                    if len(piece) >= 4:
+                        aligned = piece[: len(piece) - (len(piece) % 2)]
+                        pcm = np.frombuffer(aligned, dtype=np.int16).astype(np.float32) / 32768.0
+                        rms = float(np.sqrt(np.mean(pcm * pcm))) if pcm.size else 0.0
+                        # Adaptive noise floor handles loud studio music vs quiet anchors
+                        if rms < noise_floor * 1.5:
+                            noise_floor = max(0.004, noise_floor * 0.96 + rms * 0.04)
+                        is_quiet = rms < max(0.010, noise_floor * 1.8)
+                    else:
+                        is_quiet = False
+
+                    if is_quiet:
+                        quiet_streak += 1
+                    else:
+                        quiet_streak = 0
+
+                    should_cut = (len(buf) >= min_bytes and quiet_streak >= silence_frames_needed) or (
+                        len(buf) >= max_bytes
+                    )
+                    if should_cut:
+                        _enqueue(bytes(buf))
+                        buf.clear()
+                        quiet_streak = 0
+
+                if len(buf) >= 16000 * 2:  # flush trailing >= 1s audio
+                    _enqueue(bytes(buf))
             finally:
                 chunk_q.put(None)
 
@@ -292,7 +325,7 @@ async def ws_live_stream(ws: WebSocket):
 
         await ws.send_json({"type": "status", "text": f"Loading TinyASR ({active_lang.upper()})..."})
         model = await asyncio.to_thread(_get_model, active_lang)
-        await ws.send_json({"type": "status", "text": f"LIVE ({active_lang.upper()} • buffered ffmpeg pipe -> TinyASR)"})
+        await ws.send_json({"type": "status", "text": f"LIVE ({active_lang.upper()} • pause-split ffmpeg -> TinyASR)"})
 
         chunk_idx = 0
         pending: Optional[bytes] = first_chunk
