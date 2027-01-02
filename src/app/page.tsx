@@ -180,10 +180,10 @@ const SAMPLE_STREAM_PRESETS = [
     url: "https://ndtv24x7elemarchana.akamaized.net/hls/live/2003678/ndtv24x7/master.m3u8",
   },
   {
-    label: "NDTV India (HI)",
-    title: "NDTV India Live",
+    label: "Aaj Tak (HI)",
+    title: "Aaj Tak Live",
     lang: "hi",
-    url: "https://ndtvindiaelemarchana.akamaized.net/hls/live/2003679/ndtvindia/master.m3u8",
+    url: "https://feeds.intoday.in/aajtak/api/master.m3u8",
   },
 ];
 
